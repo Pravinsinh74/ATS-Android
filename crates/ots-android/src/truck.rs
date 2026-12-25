@@ -72,6 +72,39 @@ impl RoadGround {
         }
     }
 
+    /// Emits truck pose + nearby road segments in compact wire format for the Android GPS minimap:
+    /// `tx,tz,tyaw|x0,z0,x1,z1;x0,z0,x1,z1;...`
+    pub fn minimap_payload(&self, truck_pos: [f64; 3], truck_yaw_deg: f64, radius: f64, max_segs: usize) -> String {
+        use std::fmt::Write;
+        let r2 = radius * radius;
+        let mut out = String::with_capacity(2048);
+        let _ = write!(out, "{:.1},{:.1},{:.1}|", truck_pos[0], truck_pos[2], truck_yaw_deg);
+        let mut emitted = 0usize;
+        for seg in &self.segs {
+            let dx = seg.mid[0] - truck_pos[0];
+            let dz = seg.mid[2] - truck_pos[2];
+            if dx * dx + dz * dz > r2 {
+                continue;
+            }
+            if emitted > 0 {
+                out.push(';');
+            }
+            let _ = write!(
+                out,
+                "{:.0},{:.0},{:.0},{:.0}",
+                seg.a[0] - truck_pos[0],
+                seg.a[2] - truck_pos[2],
+                seg.b[0] - truck_pos[0],
+                seg.b[2] - truck_pos[2]
+            );
+            emitted += 1;
+            if emitted >= max_segs {
+                break;
+            }
+        }
+        out
+    }
+
     /// Picks a valid road segment midpoint nearest `near`, returning `(pos, yaw_deg)`.
     pub fn pick_spawn(&self, near: [f64; 3]) -> Option<([f64; 3], f64)> {
         let mut best: Option<(f64, &RoadSeg)> = None;
@@ -181,6 +214,8 @@ pub struct TruckState {
     pub brake: f32,
     pub steer_in: f32,
     pub cam_mode: i32, // 0 = FREE, 1 = CHASE, 2 = CAB
+    pub cab_eye_local: Vec3,
+    pub steer_sens: f64,
 }
 
 impl TruckState {
@@ -235,9 +270,9 @@ impl TruckState {
         (1050.0 + frac * 800.0).clamp(650.0, 2100.0) as u32
     }
 
-    /// Driver-eye camera positioned inside the cab behind the W900 `swheel` locator.
+    /// Driver-eye camera positioned inside the cab using the aligned `interior` locator.
     pub fn cab_camera(&self, look_yaw_deg: f64, look_pitch_deg: f64) -> ([f64; 3], f64, f64) {
-        let local_eye = Vec3::new(-0.38, 2.38, -2.05);
+        let local_eye = self.cab_eye_local;
         let world_off = self.rotation_quat() * local_eye;
         let pos = [
             self.pos[0] + world_off.x as f64,
@@ -286,15 +321,33 @@ impl TruckState {
     }
 
     pub fn step(&mut self, dt: f64, ground: &RoadGround, renderer: &mut Renderer) {
+        self.step_with_trailer(dt, ground, renderer, false);
+    }
+
+    pub fn step_with_trailer(
+        &mut self,
+        dt: f64,
+        ground: &RoadGround,
+        renderer: &mut Renderer,
+        trailer_coupled: bool,
+    ) {
         let dt = dt.clamp(0.0, 0.05);
         let throttle = self.throttle.clamp(0.0, 1.0) as f64;
         let brake = self.brake.clamp(0.0, 1.0) as f64;
-        let steer_target = (self.steer_in.clamp(-1.0, 1.0) as f64) * 30.0f64.to_radians();
+        // Speed-sensitive steering lock + progressive input curve (smooth highway control, no snapping).
+        let sens = self.steer_sens.clamp(0.4, 1.8);
+        let max_steer_deg = (30.0 / (1.0 + self.speed.abs() * 0.045)).clamp(9.0, 30.0);
+        let raw_s = self.steer_in.clamp(-1.0, 1.0) as f64;
+        let curved_s = raw_s.signum() * raw_s.abs().powf(1.35);
+        let steer_target = curved_s * max_steer_deg.to_radians();
 
-        // Smooth steering with auto-center.
-        let steer_rate = if self.steer_in.abs() > 0.05 { 3.2 } else { 4.2 };
+        let steer_rate = if self.steer_in.abs() > 0.05 {
+            (2.0 * sens).clamp(0.8, 4.0)
+        } else {
+            3.2
+        };
         let diff = steer_target - self.steer_rad;
-        self.steer_rad += diff * (steer_rate * dt).min(1.0);
+        self.steer_rad += diff * (1.0 - (-steer_rate * dt).exp());
 
         // Longitudinal dynamics (acceleration, brake/reverse, rolling/aero drag).
         if throttle > 0.01 {
@@ -364,14 +417,19 @@ impl TruckState {
             renderer.set_dynamic_instance(w.index, w.local.to_array(), basis.to_cols_array_2d());
         }
 
-        // Smooth third-person chase camera.
+        // Smooth third-person chase camera: pull further back & higher when tanker trailer is coupled.
+        let (back_dist, cam_height) = if trailer_coupled {
+            (18.5, 6.2)
+        } else {
+            (13.5, 4.6)
+        };
         let yaw_diff = ((self.yaw_deg - self.chase_yaw_deg + 540.0).rem_euclid(360.0)) - 180.0;
         self.chase_yaw_deg = (self.chase_yaw_deg + yaw_diff * (6.0 * dt).min(1.0)).rem_euclid(360.0);
         let cy_rad = self.chase_yaw_deg.to_radians();
         let goal = [
-            self.pos[0] - cy_rad.sin() * 13.5,
-            self.pos[1] + 4.6,
-            self.pos[2] + cy_rad.cos() * 13.5,
+            self.pos[0] - cy_rad.sin() * back_dist,
+            self.pos[1] + cam_height,
+            self.pos[2] + cy_rad.cos() * back_dist,
         ];
         let pos_blend = (8.0 * dt).min(1.0);
         for i in 0..3 {
@@ -397,19 +455,23 @@ fn white_fallback_tex() -> SharedTexture {
 pub(crate) struct CookedPart {
     pub(crate) mesh: Arc<CookedMesh>,
     pub(crate) materials: Vec<SharedMaterial>,
+    pub(crate) glass_mats: Vec<bool>,
     pub(crate) locators: Vec<(String, Vec3, usize)>,
     pub(crate) vis_mask: Option<Vec<bool>>,
     pub(crate) extras: u32,
     pub(crate) variant_name: String,
     pub(crate) bound_tex: usize,
     pub(crate) radius_y: f32,
+    pub(crate) bbox_min: Vec3,
+    pub(crate) bbox_max: Vec3,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatRole {
     Body,
     Tire,
     Rim,
+    Interior,
 }
 
 pub fn is_shadow_part_name(name: &str) -> bool {
@@ -596,6 +658,7 @@ pub(crate) fn cook_pmd_part(
     let fallback_tex = white_fallback_tex();
     let mut materials = Vec::with_capacity(look_mats.len());
     let mut mat_is_shadow = Vec::with_capacity(look_mats.len());
+    let mut glass_mats = Vec::with_capacity(look_mats.len());
     let mut bound_keys = std::collections::HashSet::<u64>::new();
 
     for raw_mat in &look_mats {
@@ -621,18 +684,28 @@ pub(crate) fn cook_pmd_part(
 
         let mi = material_info(vfs, &abs);
         // Apply the same hidden filter as the static world loader, except never hide truckpaint/glass.
-        let hidden = is_shadow_only || (mi.hidden && !is_truckpaint && !is_glass);
+        // For interior models, hide glass panes so the driver looks cleanly out over the hood.
+        let hidden = is_shadow_only
+            || (role == MatRole::Interior && is_glass)
+            || (mi.hidden && !is_truckpaint && !is_glass);
+        let tex_cand = mi
+            .texture
+            .clone()
+            .or_else(|| extract_raw_mat_tex0(&raw_text));
+        let tex_lower = tex_cand
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let hide_in_cab = is_glass
+            || (role == MatRole::Body
+                && (tex_lower.contains("interior_clr") || tex_lower.contains("wpass")));
         mat_is_shadow.push(hidden);
+        glass_mats.push(hide_in_cab);
 
         let is_chrome = eff_lower.contains("chrome")
             || eff_lower.contains("metal")
             || abs.to_ascii_lowercase().contains("chrome")
             || (raw_lower.contains("env_factor") && !is_truckpaint && !is_glass);
-
-        let tex_cand = mi
-            .texture
-            .clone()
-            .or_else(|| extract_raw_mat_tex0(&raw_text));
         let loaded_tex = if hidden {
             None
         } else {
@@ -690,9 +763,13 @@ pub(crate) fn cook_pmd_part(
                         shininess = 72.0;
                         [0.78, 0.80, 0.82]
                     }
-                    MatRole::Body => {
+                    MatRole::Body | MatRole::Interior => {
                         if tint[0] < 0.05 && tint[1] < 0.05 && tint[2] < 0.05 {
-                            [0.45, 0.45, 0.48]
+                            if role == MatRole::Interior {
+                                [0.58, 0.56, 0.54]
+                            } else {
+                                [0.45, 0.45, 0.48]
+                            }
                         } else {
                             tint
                         }
@@ -701,8 +778,17 @@ pub(crate) fn cook_pmd_part(
             }
         }
 
+        let add_ambient = if role == MatRole::Interior {
+            mi.add_ambient.max(0.85)
+        } else {
+            mi.add_ambient
+        };
+
         materials.push(SharedMaterial {
-            key: path_hash(&abs) ^ u64::from(hidden) ^ (u64::from(is_truckpaint) << 1),
+            key: path_hash(&abs)
+                ^ u64::from(hidden)
+                ^ (u64::from(is_truckpaint) << 1)
+                ^ (u64::from(role == MatRole::Interior) << 2),
             flags: if hidden { mi.flags } else { flags },
             tint,
             texture: tex,
@@ -711,7 +797,7 @@ pub(crate) fn cook_pmd_part(
                 kind,
                 layers: [None, None, None],
                 nmap_uv: 0,
-                add_ambient: mi.add_ambient,
+                add_ambient,
                 specular,
                 shininess: shininess.max(1.0),
                 k: mi.k,
@@ -723,6 +809,7 @@ pub(crate) fn cook_pmd_part(
         let tint = match role {
             MatRole::Tire => [0.10, 0.10, 0.11],
             MatRole::Rim => [0.78, 0.80, 0.82],
+            MatRole::Interior => [0.58, 0.56, 0.54],
             MatRole::Body => [0.58, 0.09, 0.08],
         };
         materials.push(SharedMaterial {
@@ -770,16 +857,20 @@ pub(crate) fn cook_pmd_part(
         return None;
     }
 
-    let mut min_y = f32::MAX;
-    let mut max_y = f32::MIN;
+    let mut bbox_min = Vec3::splat(f32::MAX);
+    let mut bbox_max = Vec3::splat(f32::MIN);
     for p in &selected {
         for v in &p.positions {
-            min_y = min_y.min(v[1]);
-            max_y = max_y.max(v[1]);
+            bbox_min = bbox_min.min(Vec3::from_array(*v));
+            bbox_max = bbox_max.max(Vec3::from_array(*v));
         }
     }
-    let radius_y = if max_y > min_y {
-        0.5 * (max_y - min_y)
+    if bbox_min.x > bbox_max.x {
+        bbox_min = Vec3::ZERO;
+        bbox_max = Vec3::ZERO;
+    }
+    let radius_y = if bbox_max.y > bbox_min.y {
+        0.5 * (bbox_max.y - bbox_min.y)
     } else {
         0.52
     };
@@ -821,12 +912,15 @@ pub(crate) fn cook_pmd_part(
     Some(CookedPart {
         mesh: Arc::new(mesh),
         materials,
+        glass_mats,
         locators,
         vis_mask,
         extras: extra_offset,
         variant_name,
         bound_tex: bound_keys.len(),
         radius_y,
+        bbox_min,
+        bbox_max,
     })
 }
 
@@ -864,6 +958,64 @@ pub fn find_truck_pmd(vfs: &Vfs) -> Option<String> {
         }
     }
     find_first_with_ext(vfs, "/vehicle/truck", ".pmd", 3)
+}
+
+/// Resolves a specific truck ID (e.g. `kenworth_w900`, `peterbilt_389`) to its `truck.pmd`,
+/// falling back cleanly to `find_truck_pmd` if the requested truck is missing.
+pub fn find_truck_pmd_by_id(vfs: &Vfs, truck_id: &str) -> Option<String> {
+    let clean = truck_id.trim();
+    if !clean.is_empty() {
+        let under = clean.replace('.', "_");
+        let dot = clean.replace('_', ".");
+        for cand in [
+            format!("/vehicle/truck/{clean}/truck.pmd"),
+            format!("/vehicle/truck/{under}/truck.pmd"),
+            format!("/vehicle/truck/{dot}/truck.pmd"),
+        ] {
+            if vfs.contains(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    find_truck_pmd(vfs)
+}
+
+/// Discovers an ATS 1.32 3D steering wheel `.pmd` for the given truck directory.
+pub fn find_steering_wheel_pmd(vfs: &Vfs, truck_dir: &str) -> Option<String> {
+    let short = truck_dir
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("kenworth_w900");
+    let dot = short.replace('_', ".");
+    let under = short.replace('.', "_");
+    let direct = [
+        format!("/vehicle/truck/upgrade/steering_w/{short}/standard.pmd"),
+        format!("/vehicle/truck/upgrade/steering_w/{under}/standard.pmd"),
+        format!("/vehicle/truck/upgrade/steering_w/{dot}/standard.pmd"),
+        format!("/vehicle/truck/upgrade/steering_w/{short}/wood.pmd"),
+        format!("/vehicle/truck/upgrade/steering_w/{under}/wood.pmd"),
+        format!("/vehicle/truck/upgrade/steering_w/{dot}/wood.pmd"),
+        format!("{truck_dir}/interior/steering_w.pmd"),
+        format!("{truck_dir}/interior/swheel.pmd"),
+    ];
+    if let Some(p) = direct.into_iter().find(|p| vfs.contains(p)) {
+        return Some(p);
+    }
+    for root in [
+        format!("/vehicle/truck/upgrade/steering_w/{short}"),
+        format!("/vehicle/truck/upgrade/steering_w/{under}"),
+        format!("/vehicle/truck/upgrade/steering_w/{dot}"),
+        "/vehicle/truck/upgrade/steering_w".to_string(),
+    ] {
+        if let Some(p) = find_first_with_ext(vfs, &root, ".pmd", 2) {
+            let lower = p.to_ascii_lowercase();
+            if !lower.contains("shadow") && !lower.contains("ui_") {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 fn find_model_in_sii_dir(vfs: &Vfs, def_dir: &str) -> Option<String> {
@@ -983,7 +1135,13 @@ pub struct AssembledTruck {
 
 /// Loads and assembles the truck `.pmd`/`.pmg` plus front/rear tires and rims into a `SharedChunk`.
 pub fn assemble_truck_chunk(vfs: &Vfs, cache: &Cache) -> Option<AssembledTruck> {
-    let truck_path = find_truck_pmd(vfs)?;
+    assemble_truck_chunk_for_id(vfs, cache, "")
+}
+
+/// Loads and assembles the requested truck ID (e.g. `kenworth_t680`, `peterbilt_389`,
+/// `peterbilt_579`, `kenworth_w900`) plus front/rear tires and rims into a `SharedChunk`.
+pub fn assemble_truck_chunk_for_id(vfs: &Vfs, cache: &Cache, truck_id: &str) -> Option<AssembledTruck> {
+    let truck_path = find_truck_pmd_by_id(vfs, truck_id)?;
     let truck = cook_pmd_part(vfs, cache, &truck_path, true, MatRole::Body)?;
 
     // Pick wheel locators belonging to the selected cab+chassis variant mask.
@@ -1215,14 +1373,148 @@ pub fn try_load_truck(
         brake: 0.0,
         steer_in: 0.0,
         cam_mode: 1, // start in DRIVE mode when truck loads
+        cab_eye_local: Vec3::new(-0.388, 2.443, -1.658),
+        steer_sens: 1.0,
     };
     renderer.set_dynamic_pose(state.pos, state.rotation_quat().to_array());
     let note = state.debug_tag(state.chase_pos);
     Some((state, note))
 }
 
-/// Packs the player Kenworth W900 (+6 wheels) together with an optional coupled ATS 1.32 trailer
-/// and up to `ai_count` road-lane AI vehicles inside a single `SharedChunk` (one draw batch for Mali).
+/// Result of packing the truck, wheels, exterior glass toggle, interior cab, trailer, and AI traffic.
+pub struct FleetAssembly {
+    pub truck: AssembledTruck,
+    pub trailer: Option<crate::world_systems::TrailerState>,
+    pub ai_agents: Vec<crate::world_systems::AiAgent>,
+    pub glass_inst: Option<usize>,
+    pub cab_interior_inst: Option<usize>,
+    pub cab_interior_offset: Vec3,
+    pub cab_eye_local: Vec3,
+    pub cab_diag: String,
+    pub cab_tag: &'static str,
+    pub swheel_inst: Option<usize>,
+    pub swheel_local: Vec3,
+    pub swheel_path: Option<String>,
+    pub swheel_flat_xz: bool,
+}
+
+/// Computes `(interior_offset, eye_local, diag)` matching `interior/model.pmd`'s coordinate space
+/// to the exterior truck's `interior` locator (defaulting to W900 `(-0.388, 2.443, -1.658)`).
+pub fn align_interior_to_cab(
+    truck_locators: &[(String, Vec3, usize)],
+    int_bbox_min: Vec3,
+    int_bbox_max: Vec3,
+    has_interior: bool,
+) -> (Vec3, Vec3, String) {
+    let interior_loc = truck_locators
+        .iter()
+        .find(|(n, _, _)| n == "interior")
+        .map(|(_, p, _)| *p)
+        .unwrap_or(Vec3::new(-0.388, 2.443, -1.658));
+
+    if !has_interior {
+        let diag = format!(
+            "cab_loc=({:.2},{:.2},{:.2}) int=none eye=({:.2},{:.2},{:.2})",
+            interior_loc.x,
+            interior_loc.y,
+            interior_loc.z,
+            interior_loc.x,
+            interior_loc.y,
+            interior_loc.z
+        );
+        return (Vec3::ZERO, interior_loc, diag);
+    }
+
+    // In SCS games, interior/model.pmd is authored with its origin (0,0,0) at the `interior` locator
+    // (driver head/eye position), so its bbox wraps Y=0 (roughly -1.0..+0.6). If an interior ever
+    // sits entirely in chassis space (min_y > 0.5 && max_y > 2.0), avoid double-shifting it.
+    let in_chassis_space = int_bbox_min.y > 0.5 && int_bbox_max.y > 2.0;
+    let offset = if in_chassis_space {
+        Vec3::ZERO
+    } else {
+        interior_loc
+    };
+    let eye = if in_chassis_space {
+        interior_loc
+    } else {
+        // Place camera at the driver eye point inside the aligned interior space (slightly forward
+        // if needed so the headrest/seatback never clips).
+        interior_loc
+    };
+    let diag = format!(
+        "cab_bb=({:.2},{:.2},{:.2})..({:.2},{:.2},{:.2}) off=({:.2},{:.2},{:.2}) eye=({:.2},{:.2},{:.2})",
+        int_bbox_min.x,
+        int_bbox_min.y,
+        int_bbox_min.z,
+        int_bbox_max.x,
+        int_bbox_max.y,
+        int_bbox_max.z,
+        offset.x,
+        offset.y,
+        offset.z,
+        eye.x,
+        eye.y,
+        eye.z
+    );
+    (offset, eye, diag)
+}
+
+/// Inspects the W900 `interior` locator and `interior/model.pmd` bounding box for `Copy Report`.
+pub fn inspect_cab_alignment(vfs: &Vfs) -> String {
+    let Some(truck_path) = find_truck_pmd(vfs) else {
+        return "CAB_ALIGN: no truck.pmd".to_string();
+    };
+    let pmg_path = format!("{}.pmg", truck_path.strip_suffix(".pmd").unwrap_or(&truck_path));
+    let locators: Vec<(String, Vec3, usize)> = vfs
+        .read(&pmg_path)
+        .ok()
+        .and_then(|b| wts_formats::locator::parse(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| (l.name, Vec3::from_array(l.position), l.part))
+        .collect();
+
+    let int_path = [
+        "/vehicle/truck/kenworth_w900/interior/model.pmd",
+        "/vehicle/truck/kenworth.w900/interior/model.pmd",
+    ]
+    .into_iter()
+    .find(|p| vfs.contains(p));
+
+    let (bb_min, bb_max, has_int) = if let Some(ip) = int_path {
+        let stem = ip.strip_suffix(".pmd").unwrap_or(ip);
+        let parsed = vfs
+            .read(ip)
+            .ok()
+            .zip(vfs.read(&format!("{stem}.pmg")).ok())
+            .and_then(|(pmd, pmg)| Model::parse(ip, &pmd, &pmg).ok());
+        if let Some(m) = parsed {
+            let mut mn = Vec3::splat(f32::MAX);
+            let mut mx = Vec3::splat(f32::MIN);
+            for p in &m.pieces {
+                for v in &p.positions {
+                    mn = mn.min(Vec3::from_array(*v));
+                    mx = mx.max(Vec3::from_array(*v));
+                }
+            }
+            if mn.x <= mx.x {
+                (mn, mx, true)
+            } else {
+                (Vec3::ZERO, Vec3::ZERO, false)
+            }
+        } else {
+            (Vec3::ZERO, Vec3::ZERO, false)
+        }
+    } else {
+        (Vec3::ZERO, Vec3::ZERO, false)
+    };
+    let (_, _, diag) = align_interior_to_cab(&locators, bb_min, bb_max, has_int);
+    format!("CAB_ALIGN: {diag}")
+}
+
+/// Packs the selected player truck (+6 wheels) together with toggleable exterior glass,
+/// cab interior (`interior/model.pmd` + `anim.pmd`), 3D steering wheel, optional coupled
+/// ATS 1.32 trailer, and up to `ai_count` road-lane AI vehicles inside a single `SharedChunk`.
 pub fn assemble_fleet_chunk(
     vfs: &Vfs,
     cache: &Cache,
@@ -1231,12 +1523,35 @@ pub fn assemble_fleet_chunk(
     truck_yaw_deg: f64,
     trailer_coupled: bool,
     ai_count: usize,
-) -> Option<(
-    AssembledTruck,
-    Option<crate::world_systems::TrailerState>,
-    Vec<crate::world_systems::AiAgent>,
-)> {
-    let truck_path = find_truck_pmd(vfs)?;
+) -> Option<FleetAssembly> {
+    assemble_fleet_chunk_for_truck(
+        vfs,
+        cache,
+        ground,
+        truck_pos,
+        truck_yaw_deg,
+        trailer_coupled,
+        ai_count,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_fleet_chunk_for_truck(
+    vfs: &Vfs,
+    cache: &Cache,
+    ground: &RoadGround,
+    truck_pos: [f64; 3],
+    truck_yaw_deg: f64,
+    trailer_coupled: bool,
+    ai_count: usize,
+    truck_id: &str,
+) -> Option<FleetAssembly> {
+    let truck_path = find_truck_pmd_by_id(vfs, truck_id)?;
+    let truck_dir = truck_path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("/vehicle/truck/kenworth_w900");
     let truck = cook_pmd_part(vfs, cache, &truck_path, true, MatRole::Body)?;
 
     let mut wheel_locs: Vec<(Vec3, bool, bool)> = Vec::new();
@@ -1331,13 +1646,100 @@ pub fn assemble_fleet_chunk(
     let tr_slot = push_part(&trailer_part, trailer_path.as_deref().unwrap_or("trailer"));
     let ai_slot = push_part(&ai_part, ai_path.as_deref().unwrap_or("ai_car"));
 
+    // Load truck-specific interior/model.pmd (and interior/anim.pmd) for CAB view with boosted ambient lighting.
+    let int_model_owned = [
+        format!("{truck_dir}/interior/model.pmd"),
+        "/vehicle/truck/kenworth_w900/interior/model.pmd".to_string(),
+        "/vehicle/truck/kenworth.w900/interior/model.pmd".to_string(),
+    ]
+    .into_iter()
+    .find(|p| vfs.contains(p));
+    let int_anim_owned = [
+        format!("{truck_dir}/interior/anim.pmd"),
+        "/vehicle/truck/kenworth_w900/interior/anim.pmd".to_string(),
+        "/vehicle/truck/kenworth.w900/interior/anim.pmd".to_string(),
+    ]
+    .into_iter()
+    .find(|p| vfs.contains(p));
+    let int_model_part = int_model_owned
+        .as_deref()
+        .and_then(|p| cook_pmd_part(vfs, cache, p, false, MatRole::Interior));
+    let int_anim_part = int_anim_owned
+        .as_deref()
+        .and_then(|p| cook_pmd_part(vfs, cache, p, false, MatRole::Interior));
+    let cab_tag = match (int_model_part.is_some(), int_anim_part.is_some()) {
+        (true, true) => "model+anim",
+        (true, false) => "model",
+        (false, true) => "anim",
+        (false, false) => "ext",
+    };
+    let has_interior = int_model_part.is_some() || int_anim_part.is_some();
+    let mut int_bb_min = Vec3::splat(f32::MAX);
+    let mut int_bb_max = Vec3::splat(f32::MIN);
+    for p in [&int_model_part, &int_anim_part].into_iter().flatten() {
+        int_bb_min = int_bb_min.min(p.bbox_min);
+        int_bb_max = int_bb_max.max(p.bbox_max);
+    }
+    if int_bb_min.x > int_bb_max.x {
+        int_bb_min = Vec3::ZERO;
+        int_bb_max = Vec3::ZERO;
+    }
+    let (cab_interior_offset, cab_eye_local, cab_diag) =
+        align_interior_to_cab(&truck.locators, int_bb_min, int_bb_max, has_interior);
+
+    let int_model_slot = push_part(&int_model_part, int_model_owned.as_deref().unwrap_or("int_model"));
+    let int_anim_slot = push_part(&int_anim_part, int_anim_owned.as_deref().unwrap_or("int_anim"));
+
+    // Discover and load 3D steering wheel accessory mesh for CAB view.
+    let swheel_path = if has_interior {
+        find_steering_wheel_pmd(vfs, truck_dir)
+    } else {
+        None
+    };
+    let swheel_part = swheel_path
+        .as_deref()
+        .and_then(|p| cook_pmd_part(vfs, cache, p, false, MatRole::Interior));
+    // SCS steering wheel accessories are typically authored lying flat in XZ (Y-up hub axis).
+    // Check if Y is the thinnest axis so we always stand the wheel upright facing the driver (~22° tilt).
+    let swheel_flat_xz = swheel_part.as_ref().map_or(true, |swp| {
+        let ext = swp.bbox_max - swp.bbox_min;
+        ext.y <= ext.x && ext.y <= ext.z
+    });
+    let swheel_local = int_model_part
+        .as_ref()
+        .and_then(|im| {
+            im.locators
+                .iter()
+                .find(|(n, _, _)| n == "steering_w" || n == "swheel")
+                .map(|(_, p, _)| *p)
+        })
+        .unwrap_or(Vec3::new(0.0, -0.45, -0.58));
+    let swheel_slot = push_part(&swheel_part, swheel_path.as_deref().unwrap_or("swheel"));
+
+    let has_ext_glass = truck.mesh.submeshes.iter().any(|sub| {
+        truck
+            .glass_mats
+            .get(sub.material as usize)
+            .copied()
+            .unwrap_or(false)
+    });
+
     let actual_ai = if ai_part.is_some() {
-        ai_count.min(8)
+        ai_count.min(10)
     } else {
         0
     };
-    let inst_cap = 1 + wheel_locs.len() * 2 + usize::from(trailer_part.is_some()) + actual_ai;
+    let inst_cap = 1
+        + usize::from(has_ext_glass)
+        + usize::from(has_interior)
+        + usize::from(swheel_part.is_some())
+        + wheel_locs.len() * 2
+        + usize::from(trailer_part.is_some())
+        + actual_ai;
     let draw_cap = truck.mesh.submeshes.len()
+        + int_model_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
+        + int_anim_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
+        + swheel_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
         + wheel_locs.len() * 12
         + trailer_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
         + actual_ai * ai_part.as_ref().map_or(0, |p| p.mesh.submeshes.len());
@@ -1348,12 +1750,27 @@ pub fn assemble_fleet_chunk(
     let mut hidden_draws = 0usize;
 
     let body_inst = chunk.instance([0.0, 0.0, 0.0], Mat3::IDENTITY.to_cols_array_2d());
+    let glass_inst_idx = if has_ext_glass {
+        Some(chunk.instance([0.0, 0.0, 0.0], Mat3::IDENTITY.to_cols_array_2d()))
+    } else {
+        None
+    };
     for (si, sub) in truck.mesh.submeshes.iter().enumerate() {
         let mi = (sub.material as usize).min(truck_mat_count.saturating_sub(1)) as u32;
-        let ok = if truck.extras > 0 {
-            chunk.draw_extras(0, si as u32, body_inst, mi, truck.extras)
+        let is_glass = truck
+            .glass_mats
+            .get(sub.material as usize)
+            .copied()
+            .unwrap_or(false);
+        let inst = if is_glass {
+            glass_inst_idx.unwrap_or(body_inst)
         } else {
-            chunk.draw(0, si as u32, body_inst, mi)
+            body_inst
+        };
+        let ok = if truck.extras > 0 {
+            chunk.draw_extras(0, si as u32, inst, mi, truck.extras)
+        } else {
+            chunk.draw(0, si as u32, inst, mi)
         };
         if ok {
             dyn_draws += 1;
@@ -1362,6 +1779,49 @@ pub fn assemble_fleet_chunk(
             hidden_draws += 1;
         }
     }
+
+    // Attach interior model + anim on a dedicated instance (hidden in CHASE/FREE, shown in CAB).
+    let cab_interior_inst = if has_interior {
+        let ci = chunk.instance([0.0, -500.0, 0.0], Mat3::IDENTITY.to_cols_array_2d());
+        for (part, slot) in [
+            (&int_model_part, int_model_slot),
+            (&int_anim_part, int_anim_slot),
+        ] {
+            if let (Some(p), Some((pm_idx, mat_base))) = (part.as_ref(), slot) {
+                for (si, sub) in p.mesh.submeshes.iter().enumerate() {
+                    let local_mi = (sub.material as usize).min(p.materials.len().saturating_sub(1));
+                    let mi = (mat_base + local_mi) as u32;
+                    let _ = if p.extras > 0 {
+                        chunk.draw_extras(pm_idx, si as u32, ci, mi, p.extras)
+                    } else {
+                        chunk.draw(pm_idx, si as u32, ci, mi)
+                    };
+                }
+            }
+        }
+        Some(ci as usize)
+    } else {
+        None
+    };
+
+    // Attach 3D steering wheel on its own instance so it rotates smoothly with steering angle in CAB view.
+    let swheel_inst = if let (Some(swp), Some((sm_idx, s_mat_base))) =
+        (swheel_part.as_ref(), swheel_slot)
+    {
+        let si_inst = chunk.instance([0.0, -500.0, 0.0], Mat3::IDENTITY.to_cols_array_2d());
+        for (si, sub) in swp.mesh.submeshes.iter().enumerate() {
+            let local_mi = (sub.material as usize).min(swp.materials.len().saturating_sub(1));
+            let mi = (s_mat_base + local_mi) as u32;
+            let _ = if swp.extras > 0 {
+                chunk.draw_extras(sm_idx, si as u32, si_inst, mi, swp.extras)
+            } else {
+                chunk.draw(sm_idx, si as u32, si_inst, mi)
+            };
+        }
+        Some(si_inst as usize)
+    } else {
+        None
+    };
 
     let mut wheel_instances = Vec::new();
     let mut attach_wheel_part = |part: &Option<CookedPart>,
@@ -1486,8 +1946,8 @@ pub fn assemble_fleet_chunk(
         }
     );
 
-    Some((
-        AssembledTruck {
+    Some(FleetAssembly {
+        truck: AssembledTruck {
             chunk,
             truck_path,
             variant_name: truck.variant_name,
@@ -1503,9 +1963,36 @@ pub fn assemble_fleet_chunk(
             label: short_name,
             wheel_info,
         },
-        trailer_state,
+        trailer: trailer_state,
         ai_agents,
-    ))
+        glass_inst: glass_inst_idx.map(|i| i as usize),
+        cab_interior_inst,
+        cab_interior_offset,
+        cab_eye_local,
+        cab_diag,
+        cab_tag,
+        swheel_inst,
+        swheel_local,
+        swheel_path,
+        swheel_flat_xz,
+    })
+}
+
+/// Computes the 3x3 rotation matrix that stands the steering wheel upright facing the driver
+/// (tilted ~22° from vertical like a truck steering column) and rotates smoothly around its column axis.
+pub fn steering_wheel_basis(flat_xz: bool, wheel_ang_rad: f32) -> Mat3 {
+    if flat_xz {
+        // Mesh lies flat in XZ (hub axis = +Y): pitch +90° - 22° around X so it faces the driver,
+        // then spin cleanly around its local Y column axis.
+        let tilt = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2 - 0.38);
+        let spin = Quat::from_rotation_y(-wheel_ang_rad);
+        Mat3::from_quat(tilt * spin)
+    } else {
+        // Mesh is already upright facing Z: tilt -22° around X and spin around Z.
+        let tilt = Quat::from_rotation_x(-0.38);
+        let spin = Quat::from_rotation_z(-wheel_ang_rad);
+        Mat3::from_quat(tilt * spin)
+    }
 }
 
 #[cfg(test)]
@@ -1536,5 +2023,50 @@ mod tests {
         assert!((yaw - 0.0).abs() < 1e-6);
         let y = g.sample_y(0.0, -10.0, 0.0);
         assert!((y - 10.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn align_interior_to_cab_uses_interior_locator_for_eye_relative_mesh() {
+        let locs = vec![(
+            "interior".to_string(),
+            Vec3::new(-0.388, 2.443, -1.658),
+            6usize,
+        )];
+        let (off, eye, diag) = align_interior_to_cab(
+            &locs,
+            Vec3::new(-0.8, -0.9, -1.2),
+            Vec3::new(1.5, 0.5, 0.6),
+            true,
+        );
+        assert!((off - Vec3::new(-0.388, 2.443, -1.658)).length() < 1e-4);
+        assert!((eye - Vec3::new(-0.388, 2.443, -1.658)).length() < 1e-4);
+        assert!(diag.contains("cab_bb="));
+
+        // If already in chassis space, do not double-shift.
+        let (off2, eye2, _) = align_interior_to_cab(
+            &locs,
+            Vec3::new(-1.1, 1.4, -2.8),
+            Vec3::new(1.1, 3.0, -0.8),
+            true,
+        );
+        assert_eq!(off2, Vec3::ZERO);
+        assert!((eye2 - Vec3::new(-0.388, 2.443, -1.658)).length() < 1e-4);
+    }
+
+    #[test]
+    fn steering_wheel_basis_stands_flat_mesh_upright() {
+        let b0 = steering_wheel_basis(true, 0.0);
+        let hub0 = b0 * Vec3::Y;
+        assert!(hub0.z.abs() > hub0.y.abs(), "expected |nz| > |ny|, got {hub0:?}");
+        assert!(hub0.z > 0.85, "expected flat wheel hub to face driver (+Z), got {hub0:?}");
+        assert!(hub0.y > 0.25 && hub0.y < 0.55, "expected ~22 deg column tilt, got {hub0:?}");
+        // Spinning the steering wheel must keep the hub axis fixed along the tilted column.
+        let b1 = steering_wheel_basis(true, 1.2);
+        let hub1 = b1 * Vec3::Y;
+        assert!((hub0 - hub1).length() < 1e-4, "hub axis drifted while spinning: {hub0:?} vs {hub1:?}");
+        // Upright mesh must also keep |nz| > |ny|.
+        let bu = steering_wheel_basis(false, 0.5);
+        let nu = bu * Vec3::Z;
+        assert!(nu.z.abs() > nu.y.abs(), "expected upright |nz| > |ny|, got {nu:?}");
     }
 }

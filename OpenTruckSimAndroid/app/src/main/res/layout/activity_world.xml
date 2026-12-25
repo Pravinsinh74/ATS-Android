@@ -1,0 +1,573 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+
+    <SurfaceView
+        android:id="@+id/worldSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Optional debug telemetry bar (OFF by default; toggle in Options -> Graphics) -->
+    <TextView
+        android:id="@+id/worldHud"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="12dp"
+        android:layout_marginEnd="96dp"
+        android:background="#990D1117"
+        android:fontFamily="monospace"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="6dp"
+        android:text="@string/world_loading"
+        android:textColor="#E6EDF3"
+        android:textSize="9sp"
+        android:visibility="gone" />
+
+    <!-- Top-right subtle translucent ATS action strip -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="12dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnToggleGps"
+            android:layout_width="42dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:padding="0dp"
+            android:text="GPS"
+            android:textColor="#E6E9EE"
+            android:textSize="9sp" />
+
+        <Button
+            android:id="@+id/btnToggleAudio"
+            android:layout_width="38dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/ats_btn_glass"
+            android:padding="0dp"
+            android:text="♪"
+            android:textColor="#E6E9EE"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnCycleJob"
+            android:layout_width="38dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/ats_btn_glass"
+            android:padding="0dp"
+            android:text="⛟"
+            android:textColor="#E6E9EE"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnCamMode"
+            android:layout_width="56dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:padding="0dp"
+            android:text="CHASE"
+            android:textColor="#E6E9EE"
+            android:textSize="9sp" />
+
+        <Button
+            android:id="@+id/btnExitWorld"
+            android:layout_width="38dp"
+            android:layout_height="34dp"
+            android:background="@drawable/ats_btn_glass"
+            android:padding="0dp"
+            android:text="❚❚"
+            android:textColor="#E6E9EE"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Authentic ATS 1.32 Route Advisor (/ui/adviser.sii + /ui/adviser_map.sii, bottom-right above pedals) -->
+    <LinearLayout
+        android:id="@+id/adviserPanel"
+        android:layout_width="210dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="10dp"
+        android:layout_marginBottom="98dp"
+        android:background="#E816181C"
+        android:orientation="vertical"
+        android:padding="1dp">
+
+        <!-- SCS adviser tab bar: decoded /material/ui/adviser/ tab icon sprites -->
+        <LinearLayout
+            android:id="@+id/adviserTabStrip"
+            android:layout_width="match_parent"
+            android:layout_height="24dp"
+            android:background="#E8262930"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/adviserTabMap"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="#3AE5A01D"
+                android:contentDescription="Map"
+                android:padding="3dp"
+                android:scaleType="fitCenter" />
+
+            <ImageView
+                android:id="@+id/adviserTabJob"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:contentDescription="Job"
+                android:padding="3dp"
+                android:scaleType="fitCenter" />
+
+            <ImageView
+                android:id="@+id/adviserTabDmg"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:contentDescription="Damage"
+                android:padding="3dp"
+                android:scaleType="fitCenter" />
+
+            <ImageView
+                android:id="@+id/adviserTabInfo"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:contentDescription="Info"
+                android:padding="3dp"
+                android:scaleType="fitCenter" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#FF6A707B" />
+
+        <com.example.opentrucksim.RouteAdvisorMapView
+            android:id="@+id/adviserMap"
+            android:layout_width="match_parent"
+            android:layout_height="96dp"
+            android:layout_margin="2dp" />
+
+        <LinearLayout
+            android:id="@+id/adviserStrip"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#F51A1C22"
+            android:orientation="vertical"
+            android:paddingHorizontal="6dp"
+            android:paddingVertical="4dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ImageView
+                    android:id="@+id/adviserLogoImg"
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:layout_marginEnd="4dp"
+                    android:scaleType="fitCenter"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/adviserSpeed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-condensed"
+                    android:text="0"
+                    android:textColor="#F5F7FA"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="3dp"
+                    android:fontFamily="sans-serif"
+                    android:text="MPH"
+                    android:textColor="#9AA2AE"
+                    android:textSize="8sp" />
+
+                <TextView
+                    android:id="@+id/adviserGear"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:background="#FF30343C"
+                    android:fontFamily="sans-serif-medium"
+                    android:paddingHorizontal="7dp"
+                    android:paddingVertical="1dp"
+                    android:text="N"
+                    android:textColor="#FFF0C62A"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/adviserNav"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif"
+                    android:maxLines="1"
+                    android:text="HIGHWAY"
+                    android:textColor="#DCE1E8"
+                    android:textSize="8sp" />
+            </LinearLayout>
+
+            <ProgressBar
+                android:id="@+id/adviserRpm"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="2dp"
+                android:layout_marginTop="2dp"
+                android:max="2100"
+                android:progress="650"
+                android:progressBackgroundTint="#33FFFFFF"
+                android:progressTint="#FFF0C62A" />
+
+            <TextView
+                android:id="@+id/adviserJob"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:text="FREE ROAM"
+                android:textColor="#FFF0C62A"
+                android:textSize="8sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Center error banner when sector/map loading reports a format mismatch -->
+    <TextView
+        android:id="@+id/worldErrorBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:layout_margin="28dp"
+        android:background="@drawable/ats_panel_bg"
+        android:fontFamily="monospace"
+        android:padding="16dp"
+        android:textColor="#FF7B72"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
+    <!-- Bottom-left FREE camera movement pad (translucent glass) -->
+    <LinearLayout
+        android:id="@+id/freeMovePad"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_margin="16dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnFwd"
+            android:layout_width="56dp"
+            android:layout_height="46dp"
+            android:background="@drawable/ats_btn_glass"
+            android:text="▲"
+            android:textColor="#F0F6FC"
+            android:textSize="14sp" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnLeft"
+                android:layout_width="56dp"
+                android:layout_height="46dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/ats_btn_glass"
+                android:text="◄"
+                android:textColor="#F0F6FC"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnBack"
+                android:layout_width="56dp"
+                android:layout_height="46dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/ats_btn_glass"
+                android:text="▼"
+                android:textColor="#F0F6FC"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnRight"
+                android:layout_width="56dp"
+                android:layout_height="46dp"
+                android:background="@drawable/ats_btn_glass"
+                android:text="►"
+                android:textColor="#F0F6FC"
+                android:textSize="14sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Bottom-right FREE height + speed controls (shifted left so never overlapping Route Advisor) -->
+    <LinearLayout
+        android:id="@+id/freeHeightPad"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="232dp"
+        android:layout_marginBottom="16dp"
+        android:gravity="end"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnBoost"
+            android:layout_width="60dp"
+            android:layout_height="40dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:text="1x"
+            android:textColor="#E6E9EE"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnUp"
+            android:layout_width="60dp"
+            android:layout_height="46dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:text="UP"
+            android:textColor="#E6E9EE"
+            android:textSize="10sp" />
+
+        <Button
+            android:id="@+id/btnDown"
+            android:layout_width="60dp"
+            android:layout_height="46dp"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:text="DN"
+            android:textColor="#E6E9EE"
+            android:textSize="10sp" />
+    </LinearLayout>
+
+    <!-- Bottom-left subtle dark glass DRIVE steering arrows -->
+    <LinearLayout
+        android:id="@+id/driveSteerPad"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_margin="18dp"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnSteerLeft"
+            android:layout_width="76dp"
+            android:layout_height="64dp"
+            android:layout_marginEnd="10dp"
+            android:alpha="0.78"
+            android:background="@drawable/ats_btn_glass"
+            android:text="◄"
+            android:textColor="#E6E9EE"
+            android:textSize="20sp" />
+
+        <Button
+            android:id="@+id/btnSteerRight"
+            android:layout_width="76dp"
+            android:layout_height="64dp"
+            android:alpha="0.78"
+            android:background="@drawable/ats_btn_glass"
+            android:text="►"
+            android:textColor="#E6E9EE"
+            android:textSize="20sp" />
+    </LinearLayout>
+
+    <!-- Bottom-right subtle dark glass DRIVE brake/throttle pedals -->
+    <LinearLayout
+        android:id="@+id/drivePedalPad"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="18dp"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnBrake"
+            android:layout_width="70dp"
+            android:layout_height="64dp"
+            android:layout_marginEnd="10dp"
+            android:alpha="0.78"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:text="‖\nBRAKE"
+            android:textColor="#E2C3C0"
+            android:textSize="9sp" />
+
+        <Button
+            android:id="@+id/btnGas"
+            android:layout_width="78dp"
+            android:layout_height="84dp"
+            android:alpha="0.82"
+            android:background="@drawable/ats_btn_glass"
+            android:fontFamily="sans-serif-medium"
+            android:text="▲\nGAS"
+            android:textColor="#E6E9EE"
+            android:textSize="10sp" />
+    </LinearLayout>
+
+    <!-- Unified ATS 1.32 Pause / World Map / Jobs / Options modal frame -->
+    <FrameLayout
+        android:id="@+id/pauseOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#B80C0E11"
+        android:clickable="true"
+        android:focusable="true"
+        android:padding="20dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/ats_panel_bg"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:background="#E61B1F24"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp">
+
+                <TextView
+                    android:id="@+id/pauseTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:letterSpacing="0.08"
+                    android:text="PAUSED"
+                    android:textColor="#F0F2F5"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnPauseClose"
+                    android:layout_width="86dp"
+                    android:layout_height="30dp"
+                    android:background="@drawable/ats_btn_amber"
+                    android:fontFamily="sans-serif-medium"
+                    android:padding="0dp"
+                    android:text="RESUME"
+                    android:textColor="#0E1012"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="#40FFFFFF" />
+
+            <ScrollView
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:fillViewport="true">
+
+                <LinearLayout
+                    android:id="@+id/pauseBody"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="14dp" />
+            </ScrollView>
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- Authentic ATS 1.32 Loading Screen overlay -->
+    <FrameLayout
+        android:id="@+id/loadingOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#0C0E11"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:id="@+id/loadingBgImage"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:alpha="0.45"
+            android:scaleType="centerCrop" />
+
+        <ImageView
+            android:id="@+id/loadingLogoImg"
+            android:layout_width="320dp"
+            android:layout_height="140dp"
+            android:layout_gravity="center"
+            android:layout_marginBottom="36dp"
+            android:scaleType="fitCenter" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
+            android:background="#E614171A"
+            android:orientation="vertical"
+            android:paddingHorizontal="36dp"
+            android:paddingVertical="20dp">
+
+            <TextView
+                android:id="@+id/loadingStage"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
+                android:letterSpacing="0.04"
+                android:text="Mounting ATS 1.32 archives..."
+                android:textColor="#E6E9EE"
+                android:textSize="12sp" />
+
+            <ProgressBar
+                android:id="@+id/loadingProgress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="5dp"
+                android:layout_marginTop="10dp"
+                android:max="100"
+                android:progress="15"
+                android:progressBackgroundTint="#33FFFFFF"
+                android:progressTint="#E5A01D" />
+        </LinearLayout>
+    </FrameLayout>
+
+</FrameLayout>
