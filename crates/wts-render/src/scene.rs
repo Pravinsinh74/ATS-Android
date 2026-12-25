@@ -218,8 +218,15 @@ pub fn material_info(vfs: &Vfs, path: &str) -> MaterialInfo {
         let tint = hex
             .and_then(|h| u32::from_str_radix(h, 16).ok())
             .map_or([0.48, 0.39, 0.27], |c| [lin(c >> 16), lin(c >> 8), lin(c)]);
+        let flags = if file.starts_with("__DESERT_GROUND__") {
+            crate::gpu_types::MAT_SKIRT
+        } else if file == wts_formats::material::NOTFOUND {
+            crate::gpu_types::MAT_TERRAIN
+        } else {
+            0
+        };
         return MaterialInfo {
-            flags: 0,
+            flags,
             tint,
             texture: None,
             hidden: false,
@@ -325,9 +332,28 @@ pub fn material_info_of(m: &Mat, hex: Option<&str>) -> MaterialInfo {
             let range = m.attribute("heightmap_height_range").filter(|v| v.len() >= 2)?;
             Some((t.to_string(), (range[1] - range[0]) / s))
         });
+    let base_tex_l = m.base_texture().unwrap_or("").to_ascii_lowercase();
+    let is_decal = m.effect.contains("decal") || class & (MAT_BLEND | MAT_CUTOUT) != 0;
+    let is_asphalt_road = !is_decal
+        && (base_tex_l.contains("asphalt")
+            || base_tex_l.contains("tarmac")
+            || base_tex_l.contains("bitumen"))
+        && !base_tex_l.contains("line")
+        && !base_tex_l.contains("mark")
+        && !base_tex_l.contains("stripe")
+        && !base_tex_l.contains("arrow")
+        && !base_tex_l.contains("crosswalk")
+        && !base_tex_l.contains("curb")
+        && !base_tex_l.contains("sidewalk")
+        && !base_tex_l.contains("concrete");
+    let road_scale = if is_asphalt_road { 0.68 } else { 1.0 };
     MaterialInfo {
         flags: class | veg | mult | if hex == Some("detail") { crate::gpu_types::MAT_DETAIL } else { 0 } | if m.effect.contains("decal") { MAT_DECAL } else { 0 },
-        tint: [d[0] * color[0], d[1] * color[1], d[2] * color[2]],
+        tint: [
+            d[0] * color[0] * road_scale,
+            d[1] * color[1] * road_scale,
+            d[2] * color[2] * road_scale,
+        ],
         texture: m.base_texture().map(str::to_string),
         hidden: matches!(m.class(), MaterialClass::Hidden) && !light,
         kind,
@@ -404,13 +430,22 @@ pub fn ground_casts_none(scene: &Scene, materials: &mut Vec<MaterialDesc>, draws
         .iter()
         .map(|d| {
             let class = d.mesh.checked_sub(scene.first_generated_mesh).and_then(|g| scene.generated_classes.get(g as usize));
+            let is_terrain = matches!(class, Some(MeshClass::Terrain));
             let ground = matches!(class, Some(MeshClass::Terrain | MeshClass::Road | MeshClass::Sidewalk | MeshClass::Patch));
-            if !ground || materials[d.material as usize].flags & crate::gpu_types::MAT_NO_SHADOW_FX == 0 {
+            let add_nocast = ground && materials[d.material as usize].flags & crate::gpu_types::MAT_NO_SHADOW_FX != 0;
+            let add_terrain = is_terrain && materials[d.material as usize].flags & crate::gpu_types::MAT_TERRAIN == 0;
+            if !add_nocast && !add_terrain {
                 return *d;
             }
-            let material = *copies.entry(d.material).or_insert_with(|| {
+            let key_flag = if add_terrain { d.material | (1u32 << 31) } else { d.material };
+            let material = *copies.entry(key_flag).or_insert_with(|| {
                 let mut m = materials[d.material as usize].clone();
-                m.flags |= crate::gpu_types::MAT_NOCAST;
+                if add_nocast {
+                    m.flags |= crate::gpu_types::MAT_NOCAST;
+                }
+                if add_terrain {
+                    m.flags |= crate::gpu_types::MAT_TERRAIN;
+                }
                 materials.push(m);
                 materials.len() as u32 - 1
             });

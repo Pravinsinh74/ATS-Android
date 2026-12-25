@@ -13,6 +13,7 @@ use wts_render::bc_fallback;
 use wts_render::ctx::{Ctx, Wants};
 
 pub mod adviser_ui;
+pub mod cab_screens;
 pub mod truck;
 pub mod ui_assets;
 pub mod ui_sii;
@@ -1514,23 +1515,25 @@ struct WorldSession {
     audio_vfs: Option<String>,
     all_cities: Vec<world_systems::CityInfo>,
     all_cities_idx: usize,
+    cab_screens: cab_screens::CabScreenUpdater,
+    odometer_mi: f64,
 }
 
 fn fallback_daylight(sun_dir: glam::Vec3) -> wts_render::daylight::Daylight {
     wts_render::daylight::Daylight {
         light_dir: sun_dir,
         sun_dir,
-        sun_color: [2.4, 2.2, 1.9],
-        sun_specular: [1.5, 1.4, 1.2],
-        ambient: [0.42, 0.52, 0.68],
-        fog: [0.58, 0.70, 0.84],
-        fog_sun: [0.95, 0.85, 0.68],
-        fog_curve: [320.0, 0.00085, 0.0, 0.012],
+        sun_color: [3.2, 2.75, 2.15],
+        sun_specular: [1.9, 1.7, 1.35],
+        ambient: [0.34, 0.44, 0.62],
+        fog: [1.85, 2.22, 2.52],
+        fog_sun: [2.58, 2.44, 2.13],
+        fog_curve: [320.0, 0.00075, 0.0, 0.010],
         night: 0.0,
         disc: [8.0, 7.0, 5.5],
-        sky_top: [0.14, 0.36, 0.82],
+        sky_top: [0.22, 0.76, 2.18],
         stars: 0.0,
-        sky_fog_density: 0.00045,
+        sky_fog_density: 0.00040,
         lamp_fill: [0.0; 3],
         grade: wts_render::daylight::Grade::default(),
         tone: wts_render::tone::ToneCurve::build(0.0, 0.0),
@@ -1539,35 +1542,80 @@ fn fallback_daylight(sun_dir: glam::Vec3) -> wts_render::daylight::Daylight {
     }
 }
 
-/// Returns the lowest Y elevation among loaded road, prefab, and terrain nodes so the
-/// desert ground skirt never slices through valleys or depressed roads.
+/// Returns the lowest Y elevation among ALL loaded road, prefab, terrain, and bezier nodes so the
+/// desert ground skirt never slices through valleys, intersections, aprons, or depressed roads.
 pub fn lowest_world_y(loaded: &wts_world::map::Loaded, fallback: f64) -> f64 {
     let mut min_y = f64::INFINITY;
     for it in &loaded.items {
-        let uids: &[u64] = match &it.data {
-            wts_formats::map::ItemData::Road(r) => &[r.node0_uid, r.node1_uid],
-            wts_formats::map::ItemData::Terrain(t) => &[t.node0_uid, t.node1_uid],
-            wts_formats::map::ItemData::Prefab(p) => {
-                if let Some(u) = p.head.node_uids.first() {
-                    if let Some(n) = loaded.node(*u) {
+        match &it.data {
+            wts_formats::map::ItemData::Road(r) => {
+                for &uid in &[r.node0_uid, r.node1_uid] {
+                    if let Some(n) = loaded.node(uid) {
                         min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
                     }
                 }
-                continue;
             }
-            _ => continue,
-        };
-        for &uid in uids {
-            if let Some(n) = loaded.node(uid) {
-                min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
+            wts_formats::map::ItemData::Terrain(t) => {
+                for &uid in &[t.node0_uid, t.node1_uid] {
+                    if let Some(n) = loaded.node(uid) {
+                        min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
+                    }
+                }
             }
+            wts_formats::map::ItemData::Prefab(p) => {
+                for &uid in &p.head.node_uids {
+                    if let Some(n) = loaded.node(uid) {
+                        min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
+                    }
+                }
+            }
+            wts_formats::map::ItemData::BezierPatch(b) => {
+                if let Some(n) = loaded.node(b.node_uid) {
+                    min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
+                }
+            }
+            _ => {}
         }
     }
     if min_y.is_finite() { min_y } else { fallback }
 }
 
+/// Scans built scene mesh vertices (before adding the desert skirt) to find the true minimum
+/// world Y elevation across terrain valleys, road beds, prefabs, and airport aprons.
+pub fn lowest_scene_y(scene: &wts_world::build::Scene) -> Option<f64> {
+    let mut min_y = f64::INFINITY;
+    for d in &scene.draws {
+        let Some(inst) = scene.instances.get(d.instance as usize) else {
+            continue;
+        };
+        let Some(mesh) = scene.meshes.get(d.mesh as usize) else {
+            continue;
+        };
+        let inst_y = inst.position[1];
+        for v in &mesh.vertices {
+            let y = inst_y + f64::from(v.pos[1]);
+            if y.is_finite() && y < min_y {
+                min_y = y;
+            }
+        }
+    }
+    min_y.is_finite().then_some(min_y)
+}
+
+/// Computes a safe desert ground skirt elevation strictly below the lowest loaded road, prefab,
+/// terrain node, and built mesh vertex (at least `2.0 m` below `min_world_y` and `1.5 m` below `min_scene_y`).
+pub fn safe_desert_skirt_y(
+    loaded: &wts_world::map::Loaded,
+    scene: &wts_world::build::Scene,
+    fallback_y: f64,
+) -> f64 {
+    let node_min = lowest_world_y(loaded, fallback_y);
+    let mesh_min = lowest_scene_y(scene).unwrap_or(node_min);
+    node_min.min(mesh_min) - 2.0
+}
+
 /// Appends a low 24 km x 24 km warm desert ground skirt plane (2 triangles) beneath the sector
-/// so gaps outside the road corridor or around airport aprons fade naturally into horizon fog
+/// so gaps outside the road corridor or around airport aprons fade naturally into bright horizon fog
 /// instead of glaring as bare dark-teal void. Never uses SCS's red `NOTFOUND` material.
 pub fn add_desert_ground_skirt(scene: &mut wts_world::build::Scene, center: [f64; 3], skirt_y: f64) {
     const HALF: f32 = 12000.0;
@@ -1861,7 +1909,7 @@ fn start_world_inner(
         area,
         MALI_SAFE_MODE.plant_cap,
     );
-    let skirt_y = (lowest_world_y(&loaded, center[1]) - 16.0).min(center[1] - 48.0);
+    let skirt_y = safe_desert_skirt_y(&loaded, &scene, center[1]);
     add_desert_ground_skirt(&mut scene, center, skirt_y);
     let flat = wts_render::scene::flatten(&scene, &vfs, &jobs, &cache);
 
@@ -1889,54 +1937,92 @@ fn start_world_inner(
     )
     .map_err(|e| format!("Renderer::with_config: {e:#}"))?;
 
-    // Set daylight & skybox — without set_daylight(), wts-render renders pitch-black unlit_day()!
+    // Set sunlit Southwest midday lighting & sky dome — without set_daylight(), wts-render renders pitch-black unlit_day()!
     let sun_az = 215.0f32;
-    let sun_el = 38.0f32;
+    let sun_el = 44.0f32;
     renderer.set_sun(sun_az, sun_el);
     let (a, e) = (sun_az.to_radians(), sun_el.to_radians());
     let fb_dir = glam::Vec3::new(a.sin() * e.cos(), e.sin(), -a.cos() * e.cos());
     let climate = Climate::load(&vfs, "default");
-    let (dl, climate_note) = if !climate.is_empty() {
+    let (mut dl, sky_candidate, climate_base_note) = if !climate.is_empty() {
         let mut dl = Daylight::at(&climate, 13.0, 0.0);
         let sun_max = dl.sun_color[0].max(dl.sun_color[1]).max(dl.sun_color[2]);
         let mut sky_cache = SkyCache::new(MALI_SAFE_MODE.texture_max);
         let sky_sample = climate.sky_at(13.0);
         let sky_state = sky_cache.resolve(&vfs, &mut renderer, &sky_sample);
-        let sky_col_max = sky_state.sky_color[0]
-            .max(sky_state.sky_color[1])
-            .max(sky_state.sky_color[2]);
-        let sky_ok = sky_state.tex_a != wts_render::gpu_types::NO_TEXTURE && sky_col_max >= 0.01;
         if sun_max < 0.05 {
             dl = fallback_daylight(fb_dir);
         }
-        if sky_ok {
+        let note = format!("clim={}", climate.profiles.len());
+        (dl, Some(sky_state), note)
+    } else {
+        (fallback_daylight(fb_dir), None, "clim=fb".to_string())
+    };
+
+    // Rebalance Southwest midday sun-to-ambient contrast: warmer direct sunlight with restrained
+    // cool sky ambient fill so shadows read crisp and sun-baked tarmac never looks washed out.
+    if dl.night < 0.25 {
+        let sun_lum_raw =
+            0.2126 * dl.sun_color[0] + 0.7152 * dl.sun_color[1] + 0.0722 * dl.sun_color[2];
+        let amb_lum_raw =
+            0.2126 * dl.ambient[0] + 0.7152 * dl.ambient[1] + 0.0722 * dl.ambient[2];
+        // Ensure warm golden midday sunlight.
+        dl.sun_color = [
+            dl.sun_color[0] * 1.12,
+            dl.sun_color[1] * 1.03,
+            dl.sun_color[2] * 0.90,
+        ];
+        // Keep sun-to-ambient contrast strong (~3.6:1+) instead of flat overcast grey.
+        if sun_lum_raw > 0.2 && amb_lum_raw > sun_lum_raw * 0.28 {
+            let s = (sun_lum_raw * 0.22) / amb_lum_raw.max(1e-4);
+            dl.ambient = [dl.ambient[0] * s, dl.ambient[1] * s, dl.ambient[2] * s];
+        }
+        dl.sun_specular = [
+            dl.sun_specular[0].max(dl.sun_color[0] * 0.55),
+            dl.sun_specular[1].max(dl.sun_color[1] * 0.55),
+            dl.sun_specular[2].max(dl.sun_color[2] * 0.50),
+        ];
+    }
+
+    // Pin exposure slightly tighter against active daylight luminance so sunlit asphalt stays
+    // grounded charcoal tarmac instead of blowing out to pale grey concrete.
+    let sun_lum = 0.2126 * dl.sun_color[0] + 0.7152 * dl.sun_color[1] + 0.0722 * dl.sun_color[2];
+    let amb_lum = 0.2126 * dl.ambient[0] + 0.7152 * dl.ambient[1] + 0.0722 * dl.ambient[2];
+    let eff_lum = (sun_lum * 0.78 + amb_lum * 0.85).max(0.5);
+    let exp = (0.42 / eff_lum).clamp(0.03, 0.35);
+
+    // Match distance fog EXACTLY to the bright warm pale-blue/cream horizon of procedural_day_sky
+    // so distant terrain and desert skirts fade seamlessly instead of ending against a dark stripe.
+    if dl.night < 0.25 {
+        let inv_exp = 1.0 / exp.max(0.04);
+        dl.fog = [0.66 * inv_exp, 0.79 * inv_exp, 0.90 * inv_exp];
+        dl.fog_sun = [0.92 * inv_exp, 0.87 * inv_exp, 0.76 * inv_exp];
+    }
+    dl.fog_curve[0] = dl.fog_curve[0].min(360.0);
+    dl.fog_curve[1] = dl.fog_curve[1].max(0.00072);
+    dl.sky_fog_density = dl.sky_fog_density.max(0.00040);
+
+    let (sky_ok, sky_col_max) = if let Some(sky_state) = sky_candidate {
+        let sc_max = sky_state.sky_color[0]
+            .max(sky_state.sky_color[1])
+            .max(sky_state.sky_color[2]);
+        let ok = sky_state.tex_a != wts_render::gpu_types::NO_TEXTURE && sc_max * exp >= 0.22;
+        if ok {
             renderer.set_sky(sky_state);
         } else {
             renderer.set_sky(wts_render::sky::SkyState::default());
         }
-        let note = format!(
-            "clim={} sky={} skc={:.2}",
-            climate.profiles.len(),
-            if sky_ok { "tex" } else { "proc" },
-            sky_col_max
-        );
-        (dl, note)
+        (ok, sc_max)
     } else {
         renderer.set_sky(wts_render::sky::SkyState::default());
-        (fallback_daylight(fb_dir), "clim=fb sky=proc".to_string())
+        (false, 0.0)
     };
-    let mut dl = dl;
-    dl.fog_curve[0] = dl.fog_curve[0].min(360.0);
-    dl.fog_curve[1] = dl.fog_curve[1].max(0.00075);
-    dl.sky_fog_density = dl.sky_fog_density.max(0.0004);
+    let climate_note = format!(
+        "{climate_base_note} sky={} skc={:.2}",
+        if sky_ok { "tex" } else { "proc" },
+        sky_col_max
+    );
     renderer.set_daylight(Some(dl));
-
-    // Pin exposure against the active daylight luminance so missing black terrain/sky voids
-    // cannot drive auto-exposure to blow out sunlit roads and buildings to pure white.
-    let sun_lum = 0.2126 * dl.sun_color[0] + 0.7152 * dl.sun_color[1] + 0.0722 * dl.sun_color[2];
-    let amb_lum = 0.2126 * dl.ambient[0] + 0.7152 * dl.ambient[1] + 0.0722 * dl.ambient[2];
-    let eff_lum = (sun_lum * 0.7 + amb_lum).max(0.5);
-    let exp = (0.55 / eff_lum).clamp(0.03, 0.35);
     renderer.set_fixed_exposure(Some(exp));
 
     renderer.set_scene(&flat).map_err(|e| format!("set_scene: {e:#}"))?;
@@ -2002,6 +2088,7 @@ fn start_world_inner(
         swheel_local,
         swheel_path,
         swheel_flat_xz,
+        mut cab_screens,
         truck_note,
     ) = match truck::assemble_fleet_chunk_for_truck(
         &vfs,
@@ -2051,6 +2138,14 @@ fn start_world_inner(
                 };
                 renderer.set_dynamic_pose(st.pos, st.rotation_quat().to_array());
                 let note = st.debug_tag(st.chase_pos);
+                let cs = cab_screens::CabScreenUpdater::new(
+                    fleet.has_dash_screen,
+                    fleet.has_gps_screen,
+                    fleet.dash_orient,
+                    fleet.gps_orient,
+                    fleet.dash_slot_info,
+                    fleet.gps_slot_info,
+                );
                 (
                     Some(st),
                     fleet.trailer,
@@ -2064,6 +2159,7 @@ fn start_world_inner(
                     fleet.swheel_local,
                     fleet.swheel_path,
                     fleet.swheel_flat_xz,
+                    cs,
                     note,
                 )
             } else {
@@ -2080,6 +2176,7 @@ fn start_world_inner(
                     glam::Vec3::ZERO,
                     None,
                     true,
+                    cab_screens::CabScreenUpdater::default(),
                     "truck=err(add_dyn)".to_string(),
                 )
             }
@@ -2097,9 +2194,30 @@ fn start_world_inner(
             glam::Vec3::ZERO,
             None,
             true,
+            cab_screens::CabScreenUpdater::default(),
             "truck=none".to_string(),
         ),
     };
+
+    // Immediately paint live initial LCD cluster & GPS screen textures so frame 0 is populated.
+    if let Some(ref st) = truck_state {
+        let dest = cities.first().map(|c| [c.pos[0], c.pos[2]]);
+        cab_screens.update(
+            &mut renderer,
+            cab_screens::UPDATE_INTERVAL_SECS,
+            st.speed_mph().round() as u32,
+            st.dash_gear_label(),
+            st.rpm(),
+            0.84,
+            0.92,
+            14238.0,
+            st.pos,
+            st.yaw_deg,
+            55,
+            ground.segments(),
+            dest,
+        );
+    }
 
     let cam = if let Some(ref st) = truck_state {
         let coupled = trailer.as_ref().is_some_and(|tr| tr.coupled);
@@ -2158,7 +2276,9 @@ fn start_world_inner(
         .map(|p| format!(" ogg={p}"))
         .unwrap_or_default();
     let diag = format!(
-        "{sec_stem} {truck_note} cab={cab_tag}{ogg_note} safe=1 pm={mode_name} {climate_note} exp={exp:.2} {px_note}{miss_note}"
+        "{sec_stem} {truck_note} cab={cab_tag} dash={} gps={} skirt={skirt_y:.1}{ogg_note} safe=1 pm={mode_name} {climate_note} exp={exp:.2} {px_note}{miss_note}",
+        cab_screens.dash_slot_info,
+        cab_screens.gps_slot_info
     );
     let summary = format!(
         "OK|{}|{diag}|draws={}|tris={}|tex={} (miss {})|render={}x{}|mbd=({:.0},{:.0},{:.0}){audio_note}",
@@ -2269,6 +2389,8 @@ fn start_world_inner(
             audio_vfs,
             all_cities: Vec::new(),
             all_cities_idx: 0,
+            cab_screens,
+            odometer_mi: 14238.0,
         },
         summary,
     ))
@@ -2741,7 +2863,7 @@ impl WorldSession {
             area,
             MALI_SAFE_MODE.plant_cap,
         );
-        let skirt_y = (lowest_world_y(&loaded, spawn_pos[1]) - 16.0).min(spawn_pos[1] - 32.0);
+        let skirt_y = safe_desert_skirt_y(&loaded, &scene, spawn_pos[1]);
         add_desert_ground_skirt(&mut scene, spawn_pos, skirt_y);
         let flat = wts_render::scene::flatten(&scene, &self.vfs, &self.jobs, &self.cache);
         // Must clear dynamic.chunk before set_scene() calls clear(), otherwise add_dynamic() fails
@@ -2750,6 +2872,7 @@ impl WorldSession {
         self.renderer
             .set_scene(&flat)
             .map_err(|e| format!("CITY_ERR|{e:#}"))?;
+        self.cab_screens.reset_uploads();
 
         self.ground = ground;
         self.cities = world_systems::extract_cities(&loaded);
@@ -2802,6 +2925,13 @@ impl WorldSession {
                     self.swheel_local = fleet.swheel_local;
                     self.swheel_path = fleet.swheel_path;
                     self.swheel_flat_xz = fleet.swheel_flat_xz;
+                    self.cab_screens.has_dash = fleet.has_dash_screen;
+                    self.cab_screens.has_gps = fleet.has_gps_screen;
+                    self.cab_screens.dash_orient = fleet.dash_orient;
+                    self.cab_screens.gps_orient = fleet.gps_orient;
+                    self.cab_screens.dash_slot_info = fleet.dash_slot_info;
+                    self.cab_screens.gps_slot_info = fleet.gps_slot_info;
+                    self.cab_screens.reset_uploads();
                 }
             }
             // Immediately sync truck pose, all 6 wheels, lamps, and coupled trailer straight onto the road.
@@ -3063,9 +3193,9 @@ pub extern "C" fn ots_world_step(
                 if let Some(si_inst) = s.swheel_inst {
                     if cam_mode == 2 {
                         let sw_pos = s.cab_interior_offset + s.swheel_local;
-                        let wheel_ang = (t.steer_rad / 30.0_f64.to_radians()).clamp(-1.0, 1.0)
-                            * std::f64::consts::PI;
-                        let basis = truck::steering_wheel_basis(s.swheel_flat_xz, wheel_ang as f32);
+                        let wheel_ang =
+                            truck::steering_wheel_angle_rad(t.steer_rad, t.speed, t.steer_in);
+                        let basis = truck::steering_wheel_basis(s.swheel_flat_xz, wheel_ang);
                         s.renderer.set_dynamic_instance(
                             si_inst,
                             sw_pos.to_array(),
@@ -3076,6 +3206,26 @@ pub extern "C" fn ots_world_step(
                             .set_dynamic_instance(si_inst, hidden_pos, ident);
                     }
                 }
+                // Advance odometer and update live in-cab LCD cluster & GPS screen at ~10 Hz.
+                s.odometer_mi += t.speed.abs() * dt / 1609.344;
+                let fuel_frac = (0.84 - (s.odometer_mi - 14238.0) * 0.0025).clamp(0.12, 1.0) as f32;
+                let air_frac = if t.brake > 0.1 { 0.84 } else { 0.92 };
+                let dest_xz = s.cities.first().map(|c| [c.pos[0], c.pos[2]]);
+                s.cab_screens.update(
+                    &mut s.renderer,
+                    dt,
+                    t.speed_mph().round() as u32,
+                    t.dash_gear_label(),
+                    t.rpm(),
+                    fuel_frac,
+                    air_frac,
+                    s.odometer_mi,
+                    t.pos,
+                    t.yaw_deg,
+                    55,
+                    s.ground.segments(),
+                    dest_xz,
+                );
                 if cam_mode == 2 {
                     s.cab_look_yaw = (s.cab_look_yaw + dyaw as f64).clamp(-65.0, 65.0);
                     s.cab_look_pitch = (s.cab_look_pitch + dpitch as f64).clamp(-30.0, 30.0);
@@ -3305,7 +3455,7 @@ impl WorldSession {
             center: [focus[0], focus[1] + 16.0, focus[2]],
             radius: self.render_radius,
         };
-        let scene = wts_world::build::build_with_plant_cap(
+        let mut scene = wts_world::build::build_with_plant_cap(
             &self.vfs,
             &self.jobs,
             &self.cache,
@@ -3314,6 +3464,8 @@ impl WorldSession {
             area,
             MALI_SAFE_MODE.plant_cap,
         );
+        let skirt_y = safe_desert_skirt_y(&loaded, &scene, focus[1]);
+        add_desert_ground_skirt(&mut scene, focus, skirt_y);
         let flat = wts_render::scene::flatten(&scene, &self.vfs, &self.jobs, &self.cache);
         // Must clear dynamic.chunk before set_scene() calls clear(), otherwise add_dynamic() fails
         // silently and the truck/trailer/AI vanish after sector reloads.
@@ -3321,6 +3473,7 @@ impl WorldSession {
         if self.renderer.set_scene(&flat).is_err() {
             return;
         }
+        self.cab_screens.reset_uploads();
 
         self.ground = truck::RoadGround::from_loaded(&loaded);
         self.cities = world_systems::extract_cities(&loaded);
@@ -3355,6 +3508,13 @@ impl WorldSession {
                     self.swheel_local = fleet.swheel_local;
                     self.swheel_path = fleet.swheel_path;
                     self.swheel_flat_xz = fleet.swheel_flat_xz;
+                    self.cab_screens.has_dash = fleet.has_dash_screen;
+                    self.cab_screens.has_gps = fleet.has_gps_screen;
+                    self.cab_screens.dash_orient = fleet.dash_orient;
+                    self.cab_screens.gps_orient = fleet.gps_orient;
+                    self.cab_screens.dash_slot_info = fleet.dash_slot_info;
+                    self.cab_screens.gps_slot_info = fleet.gps_slot_info;
+                    self.cab_screens.reset_uploads();
                 }
             }
         }

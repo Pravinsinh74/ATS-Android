@@ -15,7 +15,7 @@ use wts_formats::map::ItemData;
 use wts_formats::model::Model;
 use wts_formats::texture::Format;
 use wts_formats::vfs::Vfs;
-use wts_render::gpu_types::{FX_DIF, FX_GLASS, FX_PAINT, NO_TEXTURE};
+use wts_render::gpu_types::{ENV_ON, ENV_SCHLICK, FX_DIF, FX_UNLIT, pack_env};
 use wts_render::scene::material_info;
 use wts_render::{Renderer, SharedChunk, SharedMaterial, SharedMesh, SharedShading, SharedTexture};
 use wts_world::Loaded;
@@ -24,11 +24,11 @@ use crate::find_first_with_ext;
 
 /// A single road segment used for spawning on asphalt and snapping ground height.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RoadSeg {
-    pub(crate) a: [f64; 3],
-    pub(crate) b: [f64; 3],
-    pub(crate) mid: [f64; 3],
-    pub(crate) yaw_deg: f64,
+pub struct RoadSeg {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    pub mid: [f64; 3],
+    pub yaw_deg: f64,
 }
 
 /// Lightweight road/terrain height sampler derived from the loaded sector nodes.
@@ -245,6 +245,31 @@ impl TruckState {
         }
     }
 
+    /// 12-speed automatic display label (`R`, `N`, `D1`..`D12`) for the in-cab LCD cluster.
+    pub fn dash_gear_label(&self) -> &'static str {
+        if self.speed < -0.25 {
+            "R"
+        } else if self.speed.abs() <= 0.25 {
+            "N"
+        } else {
+            let mph = self.speed_mph();
+            match mph {
+                m if m < 5.0 => "D1",
+                m if m < 10.0 => "D2",
+                m if m < 15.0 => "D3",
+                m if m < 21.0 => "D4",
+                m if m < 27.0 => "D5",
+                m if m < 33.0 => "D6",
+                m if m < 39.0 => "D7",
+                m if m < 45.0 => "D8",
+                m if m < 51.0 => "D9",
+                m if m < 57.0 => "D10",
+                m if m < 64.0 => "D11",
+                _ => "D12",
+            }
+        }
+    }
+
     pub fn rpm(&self) -> u32 {
         let mph = self.speed_mph();
         if self.speed.abs() <= 0.25 {
@@ -456,6 +481,7 @@ pub(crate) struct CookedPart {
     pub(crate) mesh: Arc<CookedMesh>,
     pub(crate) materials: Vec<SharedMaterial>,
     pub(crate) glass_mats: Vec<bool>,
+    pub(crate) paint_mats: Vec<bool>,
     pub(crate) locators: Vec<(String, Vec3, usize)>,
     pub(crate) vis_mask: Option<Vec<bool>>,
     pub(crate) extras: u32,
@@ -464,14 +490,116 @@ pub(crate) struct CookedPart {
     pub(crate) radius_y: f32,
     pub(crate) bbox_min: Vec3,
     pub(crate) bbox_max: Vec3,
+    pub(crate) has_dash_screen: bool,
+    pub(crate) has_gps_screen: bool,
+    pub(crate) dash_orient: crate::cab_screens::ScreenOrientation,
+    pub(crate) gps_orient: crate::cab_screens::ScreenOrientation,
+    pub(crate) dash_slot_info: String,
+    pub(crate) gps_slot_info: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatRole {
     Body,
+    AiBody,
     Tire,
     Rim,
     Interior,
+}
+
+/// Identifies SCS placeholder LCD cluster (`DASH-BOARD`) and GPS screen slots inside cab interiors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteriorScreen {
+    Dash,
+    Gps,
+}
+
+pub fn classify_interior_screen(
+    abs_mat: &str,
+    tex_path: Option<&str>,
+    raw_mat: &str,
+) -> Option<InteriorScreen> {
+    let mat_l = abs_mat.to_ascii_lowercase();
+    let tex_l = tex_path.unwrap_or("").to_ascii_lowercase();
+    let raw_l = raw_mat.to_ascii_lowercase();
+
+    let is_gps = tex_l.contains("/share/gps")
+        || tex_l.contains("gps.tobj")
+        || tex_l.contains("gps.dds")
+        || tex_l.contains("gps_screen")
+        || tex_l.contains("gps_display")
+        || tex_l.contains("navi_screen")
+        || mat_l.ends_with("/gps.mat")
+        || mat_l.contains("gps_screen")
+        || mat_l.contains("gps_display")
+        || mat_l.contains("navi_screen")
+        || raw_l.contains("/share/gps.tobj")
+        || raw_l.contains("gps_screen.tobj");
+    if is_gps {
+        return Some(InteriorScreen::Gps);
+    }
+
+    let is_dash = tex_l.contains("/share/dashboard")
+        || tex_l.contains("dashboard.tobj")
+        || tex_l.contains("dashboard.dds")
+        || tex_l.contains("ui_dashboard")
+        || tex_l.contains("dash_screen")
+        || tex_l.contains("dash_display")
+        || mat_l.ends_with("/dashboard.mat")
+        || mat_l.contains("ui_dashboard")
+        || mat_l.contains("dash_screen")
+        || mat_l.contains("dash_display")
+        || raw_l.contains("/share/dashboard.tobj")
+        || raw_l.contains("ui_dashboard.tobj");
+    if is_dash {
+        return Some(InteriorScreen::Dash);
+    }
+    None
+}
+
+/// Returns true for AI vehicle body shell materials that should receive varied automotive paint
+/// colors and specular clearcoat instead of flat matte primer grey.
+pub fn is_ai_paint_material(
+    eff_lower: &str,
+    abs_lower: &str,
+    tex_lower: &str,
+    is_glass: bool,
+    is_chrome: bool,
+    is_shadow_only: bool,
+) -> bool {
+    if is_glass || is_chrome || is_shadow_only {
+        return false;
+    }
+    let excl = [
+        "tire", "tyre", "wheel", "rim", "rubber", "lamp", "light", "headlight", "taillight",
+        "brake_light", "plate", "license", "glass", "window", "windshield", "interior",
+        "under", "bottom", "chassis", "exhaust", "grille", "grill", "mirror", "emblem",
+        "logo", "badge", "wiper", "dash", "seat", "carpet", "mat_",
+    ];
+    let has_explicit_paint = eff_lower.contains("truckpaint")
+        || eff_lower.contains("carpaint")
+        || abs_lower.contains("paint")
+        || abs_lower.contains("car_color")
+        || abs_lower.contains("body_color")
+        || abs_lower.contains("lacquer")
+        || tex_lower.contains("paint")
+        || tex_lower.contains("car_color");
+    if has_explicit_paint {
+        return !excl.iter().any(|k| abs_lower.contains(k));
+    }
+    // Many ATS 1.32 AI cars use `eut2.dif.spec.add.env` on `body.mat` or `color.mat` with a neutral grey AO texture.
+    let is_body_name = abs_lower.contains("body")
+        || abs_lower.contains("color")
+        || abs_lower.contains("car_")
+        || tex_lower.contains("body")
+        || tex_lower.contains("generic")
+        || tex_lower.contains("main_color")
+        || tex_lower.contains("base_color");
+    let is_excluded = excl
+        .iter()
+        .any(|k| abs_lower.contains(k) || tex_lower.contains(k));
+    let has_env_paint = eff_lower.contains("add.env") || eff_lower.contains("dif.spec");
+    is_body_name && !is_excluded && has_env_paint
 }
 
 pub fn is_shadow_part_name(name: &str) -> bool {
@@ -659,6 +787,9 @@ pub(crate) fn cook_pmd_part(
     let mut materials = Vec::with_capacity(look_mats.len());
     let mut mat_is_shadow = Vec::with_capacity(look_mats.len());
     let mut glass_mats = Vec::with_capacity(look_mats.len());
+    let mut paint_mats = Vec::with_capacity(look_mats.len());
+    let mut mat_screen: Vec<Option<InteriorScreen>> = Vec::with_capacity(look_mats.len());
+    let mut mat_abs_names: Vec<String> = Vec::with_capacity(look_mats.len());
     let mut bound_keys = std::collections::HashSet::<u64>::new();
 
     for raw_mat in &look_mats {
@@ -670,6 +801,7 @@ pub(crate) fn cook_pmd_part(
             .unwrap_or_default();
         let eff_name = extract_raw_mat_effect(&raw_text);
         let eff_lower = eff_name.to_ascii_lowercase();
+        let abs_lower = abs.to_ascii_lowercase();
         let raw_lower = raw_text.to_ascii_lowercase();
         let is_truckpaint = eff_lower.contains("truckpaint");
         let is_glass = eff_lower.contains("eut2.glass");
@@ -696,17 +828,45 @@ pub(crate) fn cook_pmd_part(
             .as_deref()
             .unwrap_or("")
             .to_ascii_lowercase();
+        let screen_kind = if role == MatRole::Interior && !hidden {
+            classify_interior_screen(&abs, tex_cand.as_deref(), &raw_text)
+        } else {
+            None
+        };
         let hide_in_cab = is_glass
-            || (role == MatRole::Body
+            || (matches!(role, MatRole::Body | MatRole::AiBody)
                 && (tex_lower.contains("interior_clr") || tex_lower.contains("wpass")));
         mat_is_shadow.push(hidden);
         glass_mats.push(hide_in_cab);
+        mat_screen.push(screen_kind);
+        mat_abs_names.push(format!(
+            "{}({})",
+            abs.rsplit('/').next().unwrap_or(&abs),
+            tex_cand
+                .as_deref()
+                .and_then(|t| t.rsplit('/').next())
+                .unwrap_or("-")
+        ));
 
         let is_chrome = eff_lower.contains("chrome")
             || eff_lower.contains("metal")
-            || abs.to_ascii_lowercase().contains("chrome")
-            || (raw_lower.contains("env_factor") && !is_truckpaint && !is_glass);
-        let loaded_tex = if hidden {
+            || abs_lower.contains("chrome")
+            || (raw_lower.contains("env_factor")
+                && !is_truckpaint
+                && !is_glass
+                && role != MatRole::AiBody);
+        let is_ai_paint = role == MatRole::AiBody
+            && is_ai_paint_material(
+                &eff_lower,
+                &abs_lower,
+                &tex_lower,
+                is_glass,
+                is_chrome,
+                is_shadow_only,
+            );
+        paint_mats.push(is_truckpaint || is_ai_paint);
+
+        let loaded_tex = if hidden || screen_kind.is_some() {
             None
         } else {
             tex_cand.as_deref().and_then(|t| {
@@ -730,16 +890,62 @@ pub(crate) fn cook_pmd_part(
         let mut tint = mi.tint;
         let mut specular = mi.specular;
         let mut shininess = mi.shininess;
+        let mut env_k = mi.k;
         let kind;
         let mut flags = mi.flags & !0x04;
 
         let mut tex = loaded_tex.or_else(|| Some(fallback_tex.clone()));
-        if is_glass {
+        if let Some(sk) = screen_kind {
+            // Backlit self-lit digital LCD / GPS screen (orientation updated after piece selection).
+            kind = FX_UNLIT;
+            tint = [1.0, 1.0, 1.0];
+            specular = [0.06, 0.06, 0.06];
+            shininess = 48.0;
+            flags = 0;
+            env_k = [0; 3];
+            tex = Some(match sk {
+                InteriorScreen::Dash => {
+                    let k = crate::cab_screens::dash_screen_key();
+                    bound_keys.insert(k);
+                    SharedTexture {
+                        key: k,
+                        tex: crate::cab_screens::dash_placeholder_tex(
+                            crate::cab_screens::ScreenOrientation::default(),
+                        ),
+                    }
+                }
+                InteriorScreen::Gps => {
+                    let k = crate::cab_screens::gps_screen_key();
+                    bound_keys.insert(k);
+                    SharedTexture {
+                        key: k,
+                        tex: crate::cab_screens::gps_placeholder_tex(
+                            crate::cab_screens::ScreenOrientation::default(),
+                        ),
+                    }
+                }
+            });
+        } else if is_glass {
             kind = FX_DIF;
             tint = [0.05, 0.08, 0.12];
             specular = [0.95, 0.95, 0.95];
             shininess = 96.0;
             flags = 0;
+            tex = Some(fallback_tex.clone());
+        } else if is_ai_paint {
+            // Varied per-agent automotive clearcoat paint (tint overridden per spawned car).
+            // Uses ENV_ON | ENV_SCHLICK without ENV_VEHICLE so env_radiance reflects our sky dome.
+            kind = FX_DIF;
+            tint = [0.06, 0.16, 0.42];
+            specular = [0.92, 0.92, 0.92];
+            shininess = 96.0;
+            flags = 0;
+            env_k = pack_env(
+                [0.58, 0.58, 0.58],
+                ENV_ON | ENV_SCHLICK,
+                [0.08, 0.90],
+                [1.0, 1.0, 1.0, 0.0],
+            );
             tex = Some(fallback_tex.clone());
         } else if is_truckpaint {
             kind = FX_DIF;
@@ -763,7 +969,7 @@ pub(crate) fn cook_pmd_part(
                         shininess = 72.0;
                         [0.78, 0.80, 0.82]
                     }
-                    MatRole::Body | MatRole::Interior => {
+                    MatRole::Body | MatRole::AiBody | MatRole::Interior => {
                         if tint[0] < 0.05 && tint[1] < 0.05 && tint[2] < 0.05 {
                             if role == MatRole::Interior {
                                 [0.58, 0.56, 0.54]
@@ -778,7 +984,9 @@ pub(crate) fn cook_pmd_part(
             }
         }
 
-        let add_ambient = if role == MatRole::Interior {
+        let add_ambient = if screen_kind.is_some() {
+            2.4
+        } else if role == MatRole::Interior {
             mi.add_ambient.max(0.85)
         } else {
             mi.add_ambient
@@ -787,8 +995,10 @@ pub(crate) fn cook_pmd_part(
         materials.push(SharedMaterial {
             key: path_hash(&abs)
                 ^ u64::from(hidden)
-                ^ (u64::from(is_truckpaint) << 1)
-                ^ (u64::from(role == MatRole::Interior) << 2),
+                ^ (u64::from(is_truckpaint || is_ai_paint) << 1)
+                ^ (u64::from(role == MatRole::Interior) << 2)
+                ^ (u64::from(screen_kind.is_some()) << 3)
+                ^ (u64::from(matches!(screen_kind, Some(InteriorScreen::Gps))) << 4),
             flags: if hidden { mi.flags } else { flags },
             tint,
             texture: tex,
@@ -800,7 +1010,7 @@ pub(crate) fn cook_pmd_part(
                 add_ambient,
                 specular,
                 shininess: shininess.max(1.0),
-                k: mi.k,
+                k: env_k,
                 n: [0, 0],
             },
         });
@@ -810,8 +1020,11 @@ pub(crate) fn cook_pmd_part(
             MatRole::Tire => [0.10, 0.10, 0.11],
             MatRole::Rim => [0.78, 0.80, 0.82],
             MatRole::Interior => [0.58, 0.56, 0.54],
-            MatRole::Body => [0.58, 0.09, 0.08],
+            MatRole::Body | MatRole::AiBody => [0.58, 0.09, 0.08],
         };
+        paint_mats.push(matches!(role, MatRole::Body | MatRole::AiBody));
+        mat_screen.push(None);
+        mat_abs_names.push("fallback".to_string());
         materials.push(SharedMaterial {
             key: path_hash(pmd_path) ^ 0x55aa,
             flags: 0,
@@ -857,6 +1070,140 @@ pub(crate) fn cook_pmd_part(
         return None;
     }
 
+    // Track interior screen slots, UV orientation, and promote the right-side screen to GPS if
+    // both cluster LCD and infotainment screen on a truck (e.g. Kenworth T680) resolve to `dashboard`.
+    let mut piece_mat_overrides: Vec<u32> = selected.iter().map(|p| p.material as u32).collect();
+    let mut has_dash_screen = false;
+    let mut has_gps_screen = false;
+    let mut dash_orient = crate::cab_screens::ScreenOrientation::default();
+    let mut gps_orient = crate::cab_screens::ScreenOrientation::default();
+    let mut dash_slots = Vec::<String>::new();
+    let mut gps_slots = Vec::<String>::new();
+
+    if role == MatRole::Interior {
+        let mut dash_pieces: Vec<(usize, f32)> = Vec::new();
+        for (idx, p) in selected.iter().enumerate() {
+            match mat_screen.get(p.material).copied().flatten() {
+                Some(InteriorScreen::Gps) => {
+                    has_gps_screen = true;
+                    gps_orient = crate::cab_screens::detect_screen_orientation(&p.positions, &p.uvs);
+                    let info = mat_abs_names.get(p.material).cloned().unwrap_or_default();
+                    if !gps_slots.contains(&info) {
+                        gps_slots.push(info);
+                    }
+                }
+                Some(InteriorScreen::Dash) => {
+                    let avg_x = if p.positions.is_empty() {
+                        0.0
+                    } else {
+                        p.positions.iter().map(|v| v[0]).sum::<f32>() / p.positions.len() as f32
+                    };
+                    dash_pieces.push((idx, avg_x));
+                }
+                None => {}
+            }
+        }
+
+        if !has_gps_screen && dash_pieces.len() >= 2 {
+            let min_x = dash_pieces.iter().map(|(_, x)| *x).fold(f32::INFINITY, f32::min);
+            let max_x = dash_pieces.iter().map(|(_, x)| *x).fold(f32::NEG_INFINITY, f32::max);
+            if max_x - min_x > 0.20 {
+                // Split at midpoint: leftmost (driver cluster) = Dash LCD, rightmost (center console) = GPS!
+                let split_x = 0.5 * (min_x + max_x);
+                let mut gps_mat_idx: Option<u32> = None;
+                for (sel_idx, px) in dash_pieces {
+                    let p = selected[sel_idx];
+                    if px >= split_x {
+                        let mat_i = match gps_mat_idx {
+                            Some(m) => m,
+                            None => {
+                                let base_mi = p.material;
+                                let mut gm = materials[base_mi].clone();
+                                let orient = crate::cab_screens::detect_screen_orientation(
+                                    &p.positions,
+                                    &p.uvs,
+                                );
+                                gps_orient = orient;
+                                let gk = crate::cab_screens::gps_screen_key();
+                                gm.key = gk;
+                                gm.texture = Some(SharedTexture {
+                                    key: gk,
+                                    tex: crate::cab_screens::gps_placeholder_tex(orient),
+                                });
+                                let new_idx = materials.len() as u32;
+                                materials.push(gm);
+                                glass_mats.push(false);
+                                paint_mats.push(false);
+                                gps_mat_idx = Some(new_idx);
+                                let info = format!(
+                                    "{}[split->gps]",
+                                    mat_abs_names.get(base_mi).cloned().unwrap_or_default()
+                                );
+                                gps_slots.push(info);
+                                has_gps_screen = true;
+                                new_idx
+                            }
+                        };
+                        piece_mat_overrides[sel_idx] = mat_i;
+                    } else {
+                        has_dash_screen = true;
+                        dash_orient =
+                            crate::cab_screens::detect_screen_orientation(&p.positions, &p.uvs);
+                        let info = mat_abs_names.get(p.material).cloned().unwrap_or_default();
+                        if !dash_slots.contains(&info) {
+                            dash_slots.push(info);
+                        }
+                    }
+                }
+            } else {
+                for (sel_idx, _) in dash_pieces {
+                    let p = selected[sel_idx];
+                    has_dash_screen = true;
+                    dash_orient =
+                        crate::cab_screens::detect_screen_orientation(&p.positions, &p.uvs);
+                    let info = mat_abs_names.get(p.material).cloned().unwrap_or_default();
+                    if !dash_slots.contains(&info) {
+                        dash_slots.push(info);
+                    }
+                }
+            }
+        } else {
+            for (sel_idx, _) in dash_pieces {
+                let p = selected[sel_idx];
+                has_dash_screen = true;
+                dash_orient = crate::cab_screens::detect_screen_orientation(&p.positions, &p.uvs);
+                let info = mat_abs_names.get(p.material).cloned().unwrap_or_default();
+                if !dash_slots.contains(&info) {
+                    dash_slots.push(info);
+                }
+            }
+        }
+
+        // Update placeholder textures to match the exact detected UV orientation.
+        if has_dash_screen {
+            let dk = crate::cab_screens::dash_screen_key();
+            for m in &mut materials {
+                if m.texture.as_ref().is_some_and(|t| t.key == dk) {
+                    m.texture = Some(SharedTexture {
+                        key: dk,
+                        tex: crate::cab_screens::dash_placeholder_tex(dash_orient),
+                    });
+                }
+            }
+        }
+        if has_gps_screen {
+            let gk = crate::cab_screens::gps_screen_key();
+            for m in &mut materials {
+                if m.texture.as_ref().is_some_and(|t| t.key == gk) {
+                    m.texture = Some(SharedTexture {
+                        key: gk,
+                        tex: crate::cab_screens::gps_placeholder_tex(gps_orient),
+                    });
+                }
+            }
+        }
+    }
+
     let mut bbox_min = Vec3::splat(f32::MAX);
     let mut bbox_max = Vec3::splat(f32::MIN);
     for p in &selected {
@@ -877,8 +1224,9 @@ pub(crate) fn cook_pmd_part(
 
     let inputs: Vec<MeshInput<'_>> = selected
         .iter()
-        .map(|p| MeshInput {
-            material: p.material as u32,
+        .zip(piece_mat_overrides.iter())
+        .map(|(p, &mat_override)| MeshInput {
+            material: mat_override,
             part: p.part as u32,
             positions: &p.positions,
             normals: &p.normals,
@@ -909,10 +1257,22 @@ pub(crate) fn cook_pmd_part(
         .map(|l| (l.name, Vec3::from_array(l.position), l.part))
         .collect();
 
+    let dash_slot_info = if dash_slots.is_empty() {
+        "none".to_string()
+    } else {
+        dash_slots.join(",")
+    };
+    let gps_slot_info = if gps_slots.is_empty() {
+        "none".to_string()
+    } else {
+        gps_slots.join(",")
+    };
+
     Some(CookedPart {
         mesh: Arc::new(mesh),
         materials,
         glass_mats,
+        paint_mats,
         locators,
         vis_mask,
         extras: extra_offset,
@@ -921,6 +1281,12 @@ pub(crate) fn cook_pmd_part(
         radius_y,
         bbox_min,
         bbox_max,
+        has_dash_screen,
+        has_gps_screen,
+        dash_orient,
+        gps_orient,
+        dash_slot_info,
+        gps_slot_info,
     })
 }
 
@@ -1396,6 +1762,12 @@ pub struct FleetAssembly {
     pub swheel_local: Vec3,
     pub swheel_path: Option<String>,
     pub swheel_flat_xz: bool,
+    pub has_dash_screen: bool,
+    pub has_gps_screen: bool,
+    pub dash_orient: crate::cab_screens::ScreenOrientation,
+    pub gps_orient: crate::cab_screens::ScreenOrientation,
+    pub dash_slot_info: String,
+    pub gps_slot_info: String,
 }
 
 /// Computes `(interior_offset, eye_local, diag)` matching `interior/model.pmd`'s coordinate space
@@ -1729,20 +2101,51 @@ pub fn assemble_fleet_chunk_for_truck(
     } else {
         0
     };
+    let mut ai_agents = Vec::new();
+    let mut ai_mat_bases: Vec<usize> = Vec::new();
+    if let (Some(ap), Some((_, base_mi))) = (ai_part.as_ref(), ai_slot) {
+        if actual_ai > 0 {
+            ai_agents = crate::world_systems::spawn_ai_agents(actual_ai, ground, truck_pos, 0);
+            for (k, ag) in ai_agents.iter().enumerate() {
+                if k == 0 {
+                    // Recolor slot 0 in place with the first agent's paint color.
+                    for (local_mi, &is_paint) in ap.paint_mats.iter().enumerate() {
+                        if is_paint {
+                            if let Some(m) = materials.get_mut(base_mi + local_mi) {
+                                m.tint = ag.paint_color;
+                            }
+                        }
+                    }
+                    ai_mat_bases.push(base_mi);
+                } else {
+                    let mat_base_k = materials.len();
+                    for (local_mi, mut m) in ap.materials.iter().cloned().enumerate() {
+                        if ap.paint_mats.get(local_mi).copied().unwrap_or(false) {
+                            m.key = m.key.wrapping_add(((k as u64) + 1) * 0x9e37_79b9_7f4a_7c15);
+                            m.tint = ag.paint_color;
+                        }
+                        materials.push(m);
+                    }
+                    ai_mat_bases.push(mat_base_k);
+                }
+            }
+        }
+    }
+
     let inst_cap = 1
         + usize::from(has_ext_glass)
         + usize::from(has_interior)
         + usize::from(swheel_part.is_some())
         + wheel_locs.len() * 2
         + usize::from(trailer_part.is_some())
-        + actual_ai;
+        + ai_agents.len();
     let draw_cap = truck.mesh.submeshes.len()
         + int_model_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
         + int_anim_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
         + swheel_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
         + wheel_locs.len() * 12
         + trailer_part.as_ref().map_or(0, |p| p.mesh.submeshes.len())
-        + actual_ai * ai_part.as_ref().map_or(0, |p| p.mesh.submeshes.len());
+        + ai_agents.len() * ai_part.as_ref().map_or(0, |p| p.mesh.submeshes.len());
     let mut chunk = SharedChunk::new(meshes, materials, inst_cap, draw_cap);
 
     let mut dyn_draws = 0usize;
@@ -1901,28 +2304,50 @@ pub fn assemble_fleet_chunk_for_truck(
         });
     }
 
-    let mut ai_agents = Vec::new();
-    if let (Some(ap), Some((am_idx, a_mat_base))) = (ai_part.as_ref(), ai_slot) {
-        if actual_ai > 0 {
-            ai_agents = crate::world_systems::spawn_ai_agents(actual_ai, ground, truck_pos, 0);
-            for ag in &mut ai_agents {
-                let a_inst = chunk.instance([0.0, -500.0, 0.0], Mat3::IDENTITY.to_cols_array_2d());
-                ag.instance_index = a_inst as usize;
-                for (si, sub) in ap.mesh.submeshes.iter().enumerate() {
-                    let local_mi =
-                        (sub.material as usize).min(ap.materials.len().saturating_sub(1));
-                    let mi = (a_mat_base + local_mi) as u32;
-                    let _ = if ap.extras > 0 {
-                        chunk.draw_extras(am_idx, si as u32, a_inst, mi, ap.extras)
-                    } else {
-                        chunk.draw(am_idx, si as u32, a_inst, mi)
-                    };
-                }
+    if let (Some(ap), Some((am_idx, _))) = (ai_part.as_ref(), ai_slot) {
+        for (k, ag) in ai_agents.iter_mut().enumerate() {
+            let mat_base_k = ai_mat_bases.get(k).copied().unwrap_or(0);
+            let a_inst = chunk.instance([0.0, -500.0, 0.0], Mat3::IDENTITY.to_cols_array_2d());
+            ag.instance_index = a_inst as usize;
+            for (si, sub) in ap.mesh.submeshes.iter().enumerate() {
+                let local_mi =
+                    (sub.material as usize).min(ap.materials.len().saturating_sub(1));
+                let mi = (mat_base_k + local_mi) as u32;
+                let _ = if ap.extras > 0 {
+                    chunk.draw_extras(am_idx, si as u32, a_inst, mi, ap.extras)
+                } else {
+                    chunk.draw(am_idx, si as u32, a_inst, mi)
+                };
             }
         }
     }
 
     chunk.seal();
+
+    let has_dash_screen = int_model_part.as_ref().is_some_and(|p| p.has_dash_screen)
+        || int_anim_part.as_ref().is_some_and(|p| p.has_dash_screen);
+    let has_gps_screen = int_model_part.as_ref().is_some_and(|p| p.has_gps_screen)
+        || int_anim_part.as_ref().is_some_and(|p| p.has_gps_screen);
+    let dash_orient = int_model_part
+        .as_ref()
+        .filter(|p| p.has_dash_screen)
+        .or_else(|| int_anim_part.as_ref().filter(|p| p.has_dash_screen))
+        .map_or_else(crate::cab_screens::ScreenOrientation::default, |p| p.dash_orient);
+    let gps_orient = int_model_part
+        .as_ref()
+        .filter(|p| p.has_gps_screen)
+        .or_else(|| int_anim_part.as_ref().filter(|p| p.has_gps_screen))
+        .map_or_else(crate::cab_screens::ScreenOrientation::default, |p| p.gps_orient);
+    let dash_slot_info = int_model_part
+        .as_ref()
+        .filter(|p| p.has_dash_screen)
+        .or_else(|| int_anim_part.as_ref().filter(|p| p.has_dash_screen))
+        .map_or_else(|| "none".to_string(), |p| p.dash_slot_info.clone());
+    let gps_slot_info = int_model_part
+        .as_ref()
+        .filter(|p| p.has_gps_screen)
+        .or_else(|| int_anim_part.as_ref().filter(|p| p.has_gps_screen))
+        .map_or_else(|| "none".to_string(), |p| p.gps_slot_info.clone());
 
     let short_name = truck_path
         .rsplit('/')
@@ -1975,7 +2400,24 @@ pub fn assemble_fleet_chunk_for_truck(
         swheel_local,
         swheel_path,
         swheel_flat_xz,
+        has_dash_screen,
+        has_gps_screen,
+        dash_orient,
+        gps_orient,
+        dash_slot_info,
+        gps_slot_info,
     })
+}
+
+/// Computes a smooth, speed-adaptive visual steering wheel angle (radians) so cab steering feels
+/// responsive both during low-speed yard turns and at highway speeds (~±210° full lock).
+pub fn steering_wheel_angle_rad(steer_rad: f64, speed_mps: f64, steer_in: f32) -> f32 {
+    let max_steer_rad = (30.0 / (1.0 + speed_mps.abs() * 0.045))
+        .clamp(9.0, 30.0)
+        .to_radians();
+    let wheel_norm = (steer_rad / max_steer_rad.max(0.05)).clamp(-1.0, 1.0);
+    let blended = (0.80 * wheel_norm + 0.20 * f64::from(steer_in.clamp(-1.0, 1.0))).clamp(-1.0, 1.0);
+    (blended * 1.15 * std::f64::consts::PI) as f32
 }
 
 /// Computes the 3x3 rotation matrix that stands the steering wheel upright facing the driver
@@ -2068,5 +2510,105 @@ mod tests {
         let bu = steering_wheel_basis(false, 0.5);
         let nu = bu * Vec3::Z;
         assert!(nu.z.abs() > nu.y.abs(), "expected upright |nz| > |ny|, got {nu:?}");
+    }
+
+    #[test]
+    fn classifies_interior_dashboard_and_gps_slots() {
+        assert_eq!(
+            classify_interior_screen(
+                "/vehicle/truck/kenworth.t680/interior/dashboard.mat",
+                Some("/vehicle/truck/share/dashboard.tobj"),
+                ""
+            ),
+            Some(InteriorScreen::Dash)
+        );
+        assert_eq!(
+            classify_interior_screen(
+                "/vehicle/truck/kenworth.t680/interior/gps.mat",
+                Some("/vehicle/truck/share/gps.tobj"),
+                ""
+            ),
+            Some(InteriorScreen::Gps)
+        );
+        assert_eq!(
+            classify_interior_screen(
+                "/vehicle/truck/kenworth.t680/interior/plastic.mat",
+                Some("/vehicle/truck/kenworth.t680/interior/ui_dashboard.dds"),
+                ""
+            ),
+            Some(InteriorScreen::Dash)
+        );
+        assert_eq!(
+            classify_interior_screen(
+                "/vehicle/truck/kenworth.t680/interior/nav.mat",
+                Some("/vehicle/truck/kenworth.t680/interior/gps_screen.dds"),
+                ""
+            ),
+            Some(InteriorScreen::Gps)
+        );
+        assert_eq!(
+            classify_interior_screen(
+                "/vehicle/truck/kenworth.t680/interior/dashboard_plastic.mat",
+                Some("/vehicle/truck/share/plastic.tobj"),
+                ""
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn classifies_ai_paint_materials_without_tires_or_glass() {
+        assert!(is_ai_paint_material(
+            "eut2.truckpaint.altuv.rfx",
+            "/vehicle/ai/sedan/paint.mat",
+            "/vehicle/ai/sedan/color.tobj",
+            false,
+            false,
+            false
+        ));
+        assert!(is_ai_paint_material(
+            "eut2.dif.spec.add.env.rfx",
+            "/vehicle/ai/1951_oldsmobile_88/body.mat",
+            "/vehicle/ai/1951_oldsmobile_88/body_ao.tobj",
+            false,
+            false,
+            false
+        ));
+        assert!(!is_ai_paint_material(
+            "eut2.dif.spec.rfx",
+            "/vehicle/ai/sedan/tire.mat",
+            "/vehicle/ai/sedan/tire.tobj",
+            false,
+            false,
+            false
+        ));
+        assert!(!is_ai_paint_material(
+            "eut2.glass.rfx",
+            "/vehicle/ai/sedan/glass.mat",
+            "/vehicle/ai/sedan/glass.tobj",
+            true,
+            false,
+            false
+        ));
+        assert!(!is_ai_paint_material(
+            "eut2.dif.spec.add.env.rfx",
+            "/vehicle/ai/sedan/chrome.mat",
+            "/vehicle/ai/sedan/chrome.tobj",
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn steering_wheel_angle_scales_responsively_at_highway_speed() {
+        let low = steering_wheel_angle_rad(0.25, 0.0, 0.5);
+        let hwy = steering_wheel_angle_rad(0.18, 28.0, 1.0);
+        assert!(low > 0.5, "low-speed turn should visibly spin wheel, got {low}");
+        assert!(hwy > 2.5, "highway full steering input should stay responsive, got {hwy}");
+        assert!(
+            steering_wheel_angle_rad(-0.2, 10.0, -1.0) < -1.0,
+            "left turn must rotate opposite direction"
+        );
     }
 }

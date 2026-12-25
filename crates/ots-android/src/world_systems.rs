@@ -421,6 +421,20 @@ pub fn find_ai_pmd(vfs: &Vfs) -> Option<String> {
     None
 }
 
+/// Realistic linear-RGB automotive paint colors for AI traffic vehicles (no flat primer grey).
+pub const AI_PAINT_PALETTE: [[f32; 3]; 10] = [
+    [0.72, 0.74, 0.76], // Oxford White
+    [0.06, 0.16, 0.42], // Deep Sapphire Blue
+    [0.48, 0.50, 0.53], // Metallic Silver
+    [0.52, 0.06, 0.06], // Crimson Red
+    [0.44, 0.34, 0.21], // Desert Champagne / Bronze
+    [0.06, 0.22, 0.12], // Forest Green
+    [0.14, 0.16, 0.19], // Charcoal Graphite
+    [0.62, 0.22, 0.05], // Burnt Copper / Sunset Orange
+    [0.18, 0.34, 0.48], // Steel Sky Blue
+    [0.34, 0.08, 0.14], // Burgundy Maroon
+];
+
 #[derive(Clone, Debug)]
 pub struct AiAgent {
     pub instance_index: usize,
@@ -429,6 +443,7 @@ pub struct AiAgent {
     pub speed_mps: f64,
     pub lane_offset: f64,
     pub dir: f64, // +1.0 or -1.0
+    pub paint_color: [f32; 3],
 }
 
 pub fn spawn_ai_agents(count: usize, ground: &RoadGround, truck_pos: [f64; 3], base_inst: usize) -> Vec<AiAgent> {
@@ -450,6 +465,8 @@ pub fn spawn_ai_agents(count: usize, ground: &RoadGround, truck_pos: [f64; 3], b
     let step = (ranked.len() / count.max(1)).max(1);
     let mut out = Vec::new();
     for (k, (_, seg_idx)) in ranked.into_iter().step_by(step).take(count).enumerate() {
+        // Scramble index so adjacent spawned cars never share identical hues.
+        let color_idx = (k * 3 + 1) % AI_PAINT_PALETTE.len();
         out.push(AiAgent {
             instance_index: base_inst + k,
             seg_idx,
@@ -457,6 +474,7 @@ pub fn spawn_ai_agents(count: usize, ground: &RoadGround, truck_pos: [f64; 3], b
             speed_mps: 11.0 + (k % 3) as f64 * 2.5,
             lane_offset: if k % 2 == 0 { 2.0 } else { -2.0 },
             dir: if k % 2 == 0 { 1.0 } else { -1.0 },
+            paint_color: AI_PAINT_PALETTE[color_idx],
         });
     }
     out

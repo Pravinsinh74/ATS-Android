@@ -112,8 +112,8 @@ const COLOR: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 /// Depth bias of the blended pass (unchanged from before; the decals' own pull is in the vertex
 /// stage, common.glsl `view_clip_mat`, docs/road-paint.md). Reverse-Z: positive is closer.
-const DECAL_BIAS: f32 = 4.0;
-const DECAL_SLOPE: f32 = 1.0;
+const DECAL_BIAS: f32 = 8.0;
+const DECAL_SLOPE: f32 = 2.0;
 /// Camera passes: opaque, cut-out, blended.
 const CAMERA_BUCKETS: u32 = 3;
 /// Sun-shadow cascades, one command bucket each (after the camera buckets).
@@ -4794,6 +4794,7 @@ impl Drop for Renderer {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
         }
+        self.remove_dynamic();
         self.clear();
         self.queue.clear();
         self.garbage.clear();
