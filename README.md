@@ -22,6 +22,17 @@ Once you upload images to a `screenshots/` folder in this repo, remove the comme
 | ![Main Menu](screenshots/menu.jpg) | ![In-Cab Driving](screenshots/driving.jpg) |
 -->
 
+## AI Usage & Development Disclosure
+
+This Android port is developed **phone-first (without a PC)** with heavy use of AI coding agents, AI chat assistants, and cloud CI builds. All testing, direction, asset verification, and on-device debugging are performed manually on Android hardware, while code generation, refactoring, and build troubleshooting are AI-assisted.
+
+### AI Tools & Models Used
+- **Google Antigravity:** Primary agentic coding environment used for multi-file Rust (`crates/ots-android/`), Android Kotlin/JNI integration, C-ABI bridge fixes, Vulkan/Mali GPU troubleshooting, and Gradle configuration.
+- **Google Gemini (`Gemini 4 Neon` & `Gemini Helium`):** Used for debugging build/runtime logs, mobile performance tuning, GitHub Actions CI workflows, repository management, and documentation.
+- **GitHub Actions:** Automated cloud compilation of `arm64-v8a` Android APKs.
+
+*(If other tools or models such as OpenAI Codex CLI or Claude are used in future commits, they will be noted here and in commit history.)*
+
 ## Workspace Overview
 - `crates/ots-android/` — Android native library bridge, truck rendering, and world systems
 - `crates/rw-hashfs/` — `.scs` HashFS archive reader
@@ -30,7 +41,7 @@ Once you upload images to a `screenshots/` folder in this repo, remove the comme
 - `crates/wts-audio/` — Audio decoding and playback backend
 
 ## Credits & Attribution
-**ATS-Android** is built on top of the upstream **Open Truck Sim** project. Full credit for the core Rust engine, file format parsers, Vulkan renderer architecture, and simulation work belongs to the Open Truck Sim authors and contributors.
+**ATS-Android** is built on top of the upstream **[Open Truck Sim](https://github.com/finalpantasy/open-truck-sim)** project by `finalpantasy`. Full credit for the core Rust engine, `.scs`/map/catalog parsers, Vulkan renderer architecture, and simulation systems belongs to the Open Truck Sim authors and contributors.
 
 ## License
 Distributed under the same license as Open Truck Sim. See [`LICENSE`](LICENSE) and [`COPYRIGHT.md`](COPYRIGHT.md) for full copyright and licensing terms.
