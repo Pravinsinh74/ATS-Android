@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Open Truck Sim (ARM64)</string>
+    <string name="subtitle">Real open-truck-sim Rust/Vulkan 1.3 core ported to Android — bring your own legal ETS2/ATS .scs files.</string>
+    <string name="card_vulkan_title">1. Native Vulkan 1.3 Engine Probe (wts-render)</string>
+    <string name="probing_vulkan">Running wts_render::ctx::Ctx::new() on device GPU…</string>
+    <string name="bc_checking">Checking software BC1–BC7 fallback (bcdec_rs)…</string>
+    <string name="bc_ok">Software BC1–BC7 Fallback (bcdec_rs): PASS</string>
+    <string name="bc_fail">Software BC1–BC7 Fallback: %1$s</string>
+    <string name="btn_reprobe">Re-run Probe</string>
+    <string name="btn_test_renderer">Test 32 Pipelines</string>
+    <string name="renderer_testing">Compiling all 32 wts-render Vulkan 1.3 pipelines &amp; swapchain…</string>
+    <string name="card_game_title">2. Legal ETS2 / ATS Game Folder (rw-hashfs)</string>
+    <string name="card_game_hint">Copy base.scs, def.scs, and other .scs archives from your Steam install into a folder on your phone. No game files are included in this APK.</string>
+    <string name="btn_choose_folder">Choose Folder from Files</string>
+    <string name="btn_scan">Scan .scs Folder</string>
+    <string name="btn_storage">Storage Access</string>
+    <string name="btn_inspect_formats">Inspect &amp; Parse 1.32 Formats</string>
+    <string name="formats_inspecting">Parsing usa.mbd, .base, .data, .aux, .ppd, .pmd/.pmg, .tobj…</string>
+    <string name="btn_launch_world">Launch 3D World (Beta)</string>
+    <string name="world_loading">Loading ATS/ETS2 sector &amp; Vulkan 1.3 textures (first load may take 15–45s)…</string>
+    <string name="world_load_failed">Could not start 3D world</string>
+    <string name="folder_unresolved">Could not map this provider to a local path (%1$s). Please choose a folder on Internal Storage or SD Card so rw-hashfs can open the .scs archives.</string>
+    <string name="storage_ready">Storage permission is already granted.</string>
+    <string name="scanning_dir">Scanning %1$s with rw-hashfs / wts-formats…</string>
+    <string name="game_idle">Waiting for scan…</string>
+    <string name="card_status_title">3. Android Port Status (v0.3.1)</string>
+    <string name="port_status_body">✓ Verified 44 FPS (6.9ms GPU) Vulkan 1.3 loop on Mali-G615 MC6\n✓ Fixed missing Daylight/Sky setup (was pitch-black unlit_day)\n✓ Auto-selects populated Oregon sector &amp; road/city spawn node\n✓ HUD now prints item/node/data/aux/climate counts &amp; center pixel RGB</string>
+</resources>

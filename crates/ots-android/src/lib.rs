@@ -12,7 +12,11 @@ use wts_formats::vfs::Vfs;
 use wts_render::bc_fallback;
 use wts_render::ctx::{Ctx, Wants};
 
+pub mod adviser_ui;
 pub mod truck;
+pub mod ui_assets;
+pub mod ui_sii;
+pub mod menu_showcase;
 pub mod world_systems;
 
 fn write_out(out_buf: *mut c_char, out_len: usize, text: &str) {
@@ -819,8 +823,8 @@ fn inspect_formats_inner(path: *const c_char, out_buf: *mut c_char, out_len: usi
                 .collect::<Vec<_>>()
                 .join("")
         };
-        if let Some(sec_path) = sec_path {
-            let sec_stem = sec_path.strip_suffix(".base").unwrap_or(&sec_path);
+        if let Some(ref sec_path) = sec_path {
+            let sec_stem = sec_path.strip_suffix(".base").unwrap_or(sec_path);
             if let Ok(b) = vfs.read(&sec_path) {
                 let ver = u32_le(&b, 0).unwrap_or(0);
                 match wts_formats::map::files::Sector::parse(&b) {
@@ -959,6 +963,39 @@ fn inspect_formats_inner(path: *const c_char, out_buf: *mut c_char, out_len: usi
         ));
         let idx = wts_world::MapIndex::open(&vfs, map_short);
         report.push_str(&format!("INDEX {map_short}: {} sectors\n", idx.sectors.len()));
+        if let Some(ref sp) = sec_path {
+            let stem = sp
+                .rsplit('/')
+                .next()
+                .unwrap_or(sp)
+                .strip_suffix(".base")
+                .unwrap_or(sp);
+            if let Some(cur) = wts_stream::SectorId::parse(stem) {
+                let mut nbrs = Vec::new();
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dz == 0 {
+                            continue;
+                        }
+                        let nx = cur.x + dx;
+                        let nz = cur.z + dz;
+                        if idx.sectors.iter().any(|s| s.x == nx && s.z == nz) {
+                            nbrs.push(format!("s{nx:+05}{nz:+05}"));
+                        }
+                    }
+                }
+                report.push_str(&format!(
+                    "NEIGHBORS s{:+05}{:+05}: [{}]\n",
+                    cur.x,
+                    cur.z,
+                    if nbrs.is_empty() {
+                        "none".to_string()
+                    } else {
+                        nbrs.join(", ")
+                    }
+                ));
+            }
+        }
     } else {
         report.push_str("MAP: no usa.mbd or europe.mbd found\n");
     }
@@ -1102,11 +1139,163 @@ fn inspect_formats_inner(path: *const c_char, out_buf: *mut c_char, out_len: usi
         }
     }
 
-    // 4. Sound format check (.bank vs .ogg)
+    // 4. Sound format check (.bank vs .ogg) + CAB alignment diagnostics
+    report.push_str(&format!("{}\n", truck::inspect_cab_alignment(&vfs)));
+    let sw_dbg = truck::find_steering_wheel_pmd(&vfs, "/vehicle/truck/kenworth_w900")
+        .unwrap_or_else(|| "none".to_string());
+    report.push_str(&format!("SWHEEL: {sw_dbg}\n"));
+    if sw_dbg != "none" {
+        let stem = sw_dbg.strip_suffix(".pmd").unwrap_or(&sw_dbg);
+        let pmg_p = format!("{stem}.pmg");
+        if let (Ok(pmd_bytes), Ok(pmg_bytes)) = (vfs.read(&sw_dbg), vfs.read(&pmg_p)) {
+            if let Ok(model) = wts_formats::model::Model::parse(&sw_dbg, &pmd_bytes, &pmg_bytes) {
+                let mut bmin = glam::Vec3::splat(f32::MAX);
+                let mut bmax = glam::Vec3::splat(f32::MIN);
+                for piece in &model.pieces {
+                    for p in &piece.positions {
+                        let v = glam::Vec3::from_array(*p);
+                        bmin = bmin.min(v);
+                        bmax = bmax.max(v);
+                    }
+                }
+                if bmin.x <= bmax.x {
+                    let ext = bmax - bmin;
+                    let flat_xz = ext.y <= ext.x && ext.y <= ext.z;
+                    let rot = truck::steering_wheel_basis(flat_xz, 0.0);
+                    let n_after = rot * if flat_xz { glam::Vec3::Y } else { glam::Vec3::Z };
+                    report.push_str(&format!(
+                        "SWHEEL_ROT: ext=({:.3},{:.3},{:.3}) flat_xz={flat_xz} n_after=({:.2},{:.2},{:.2})\n",
+                        ext.x, ext.y, ext.z, n_after.x, n_after.y, n_after.z
+                    ));
+                }
+            }
+        }
+    }
+    let desk_els = ui_assets::count_desktop_elements(&vfs);
+    let load_els = ui_sii::parse_ui_sii_with_vfs(&vfs, "/ui/loading.sii")
+        .map_or(0, |l| l.elements.len());
+    let mut ui_ok = 0usize;
+    let mut ui_err: Option<String> = None;
+    for mat_p in [
+        "/material/ui/loading/logo.mat",
+        "/material/ui/drive_1.mat",
+        "/material/ui/adviser/bcg1.mat",
+        "/material/ui/adviser/logo.mat",
+    ] {
+        match ui_sii::resolve_mat_to_tobj(&vfs, mat_p) {
+            Some(tobj) => match vfs.texture(&tobj, 256) {
+                Ok(_) => ui_ok += 1,
+                Err(e) => {
+                    if ui_err.is_none() {
+                        ui_err = Some(format!("{tobj}: {e:#}"));
+                    }
+                }
+            },
+            None => {
+                if ui_err.is_none() {
+                    ui_err = Some(format!("resolve_mat failed: {mat_p}"));
+                }
+            }
+        }
+    }
+    report.push_str(&format!(
+        "UI_REPORT: desktop_els={desk_els} loading_els={load_els} ui_tex_decoded={ui_ok} first_ui_err={}\n",
+        ui_err.as_deref().unwrap_or("ok")
+    ));
+    let desktop_3d = [
+        "/model/ui/garage/desktop_garage.pmd",
+        "/model/ui/desktop/desktop_garage.pmd",
+        "/model/ui/desktop/scene.pmd",
+    ]
+    .into_iter()
+    .find(|p| vfs.contains(p))
+    .unwrap_or("none");
+    report.push_str(&format!("DESKTOP_3D: {desktop_3d}\n"));
+    let (mut mg_roads, mut mg_prefabs, mut mg_terr, mut mg_bez) = (0usize, 0usize, 0usize, 0usize);
+    let idx = wts_world::MapIndex::open(&vfs, "usa");
+    if let Some(sec0) = idx.sectors.first() {
+            for ext in ["base", "aux"] {
+                let p = format!("map/usa/{}.{ext}", sec0.stem);
+                if let Ok(bytes) = vfs.read(&p) {
+                    if let Ok(sec) = wts_formats::map::files::Sector::parse(&bytes) {
+                        for it in &sec.items {
+                            match it.data {
+                                wts_formats::map::ItemData::Road(_) => mg_roads += 1,
+                                wts_formats::map::ItemData::Prefab(_) => mg_prefabs += 1,
+                                wts_formats::map::ItemData::Terrain(_) => mg_terr += 1,
+                                wts_formats::map::ItemData::BezierPatch(_) => mg_bez += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+    }
+    report.push_str(&format!(
+        "MAP_GEO: roads={mg_roads} prefabs={mg_prefabs} terrain_items={mg_terr} bezier_items={mg_bez}\n"
+    ));
+    let defs = wts_formats::defs::WorldDefs::load(&vfs);
+    let mut unresolved_tokens: Vec<String> = Vec::new();
+    let mut unresolved_count = 0usize;
+    if let Some(sec0) = idx.sectors.first() {
+        for ext in ["base", "aux"] {
+            let p = format!("map/usa/{}.{ext}", sec0.stem);
+            if let Ok(bytes) = vfs.read(&p) {
+                if let Ok(sec) = wts_formats::map::files::Sector::parse(&bytes) {
+                    for it in &sec.items {
+                        match &it.data {
+                            wts_formats::map::ItemData::Terrain(t) => {
+                                for q in [&t.left_terrain, &t.right_terrain] {
+                                    for m in &q.materials {
+                                        let tok = m.material.to_string();
+                                        if !defs.terrain_materials.contains_key(&tok) {
+                                            unresolved_count += 1;
+                                            if unresolved_tokens.len() < 5
+                                                && !unresolved_tokens.contains(&tok)
+                                            {
+                                                unresolved_tokens.push(tok);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            wts_formats::map::ItemData::Prefab(pf) => {
+                                let tok = pf.head.model.to_string();
+                                if !defs.prefabs.contains_key(&tok) {
+                                    unresolved_count += 1;
+                                    if unresolved_tokens.len() < 5
+                                        && !unresolved_tokens.contains(&tok)
+                                    {
+                                        unresolved_tokens.push(format!("prefab:{tok}"));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report.push_str(&format!(
+        "NOTFOUND_MATS: count={unresolved_count} sample=[{}]\n",
+        if unresolved_tokens.is_empty() {
+            "none".to_string()
+        } else {
+            unresolved_tokens.join(", ")
+        }
+    ));
     let has_bank = find_first_with_ext(&vfs, "/sound", ".bank", 3).is_some();
     let has_ogg = find_first_with_ext(&vfs, "/sound", ".ogg", 3).is_some();
+    let sound_status = if has_ogg {
+        "gapless AudioTrack PCM loop + RPM pitch active"
+    } else if has_bank {
+        "FMOD .bank only (muted on Android)"
+    } else {
+        "none found"
+    };
     report.push_str(&format!(
-        "SOUND: FMOD .bank={has_bank}, legacy .ogg={has_ogg} (muted on Android for now)\n"
+        "SOUND: FMOD .bank={has_bank}, legacy .ogg={has_ogg} ({sound_status})\n"
     ));
 
     // 5. Upstream `ots play` subsystem compatibility audit for ATS 1.32
@@ -1303,8 +1492,28 @@ struct WorldSession {
     ai_agents: Vec<world_systems::AiAgent>,
     cab_look_yaw: f64,
     cab_look_pitch: f64,
-    cab_anim_ready: bool,
+    glass_inst: Option<usize>,
+    cab_interior_inst: Option<usize>,
+    cab_interior_offset: glam::Vec3,
+    cab_diag: String,
+    cab_tag: &'static str,
+    swheel_inst: Option<usize>,
+    swheel_local: glam::Vec3,
+    swheel_path: Option<String>,
+    swheel_flat_xz: bool,
+    truck_id: String,
+    sector_limit: usize,
+    ai_count: usize,
+    fov_deg: f64,
+    steer_sens: f64,
+    render_radius: f64,
+    job_dist_rem_mi: f64,
+    job_last_pos: [f64; 3],
+    pending_job_payout: u32,
     audio_ogg: Option<String>,
+    audio_vfs: Option<String>,
+    all_cities: Vec<world_systems::CityInfo>,
+    all_cities_idx: usize,
 }
 
 fn fallback_daylight(sun_dir: glam::Vec3) -> wts_render::daylight::Daylight {
@@ -1314,20 +1523,86 @@ fn fallback_daylight(sun_dir: glam::Vec3) -> wts_render::daylight::Daylight {
         sun_color: [2.4, 2.2, 1.9],
         sun_specular: [1.5, 1.4, 1.2],
         ambient: [0.42, 0.52, 0.68],
-        fog: [0.52, 0.68, 0.88],
+        fog: [0.58, 0.70, 0.84],
         fog_sun: [0.95, 0.85, 0.68],
-        fog_curve: [450.0, 0.00035, 0.0, 0.01],
+        fog_curve: [320.0, 0.00085, 0.0, 0.012],
         night: 0.0,
         disc: [8.0, 7.0, 5.5],
         sky_top: [0.14, 0.36, 0.82],
         stars: 0.0,
-        sky_fog_density: 0.0002,
+        sky_fog_density: 0.00045,
         lamp_fill: [0.0; 3],
         grade: wts_render::daylight::Grade::default(),
         tone: wts_render::tone::ToneCurve::build(0.0, 0.0),
         target_gray: 0.18,
         low_light: [[1.907349e-9, 10000.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0]],
     }
+}
+
+/// Returns the lowest Y elevation among loaded road, prefab, and terrain nodes so the
+/// desert ground skirt never slices through valleys or depressed roads.
+pub fn lowest_world_y(loaded: &wts_world::map::Loaded, fallback: f64) -> f64 {
+    let mut min_y = f64::INFINITY;
+    for it in &loaded.items {
+        let uids: &[u64] = match &it.data {
+            wts_formats::map::ItemData::Road(r) => &[r.node0_uid, r.node1_uid],
+            wts_formats::map::ItemData::Terrain(t) => &[t.node0_uid, t.node1_uid],
+            wts_formats::map::ItemData::Prefab(p) => {
+                if let Some(u) = p.head.node_uids.first() {
+                    if let Some(n) = loaded.node(*u) {
+                        min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        for &uid in uids {
+            if let Some(n) = loaded.node(uid) {
+                min_y = min_y.min(wts_formats::map::kdop::node_position(n)[1]);
+            }
+        }
+    }
+    if min_y.is_finite() { min_y } else { fallback }
+}
+
+/// Appends a low 24 km x 24 km warm desert ground skirt plane (2 triangles) beneath the sector
+/// so gaps outside the road corridor or around airport aprons fade naturally into horizon fog
+/// instead of glaring as bare dark-teal void. Never uses SCS's red `NOTFOUND` material.
+pub fn add_desert_ground_skirt(scene: &mut wts_world::build::Scene, center: [f64; 3], skirt_y: f64) {
+    const HALF: f32 = 12000.0;
+    let positions = [
+        [-HALF, 0.0, -HALF],
+        [HALF, 0.0, -HALF],
+        [HALF, 0.0, HALF],
+        [-HALF, 0.0, HALF],
+    ];
+    let normals = [[0.0, 1.0, 0.0]; 4];
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let indices = [0u32, 2, 1, 0, 3, 2];
+    let cooked = wts_cook::mesh::cook_mesh(&[wts_cook::mesh::MeshInput {
+        material: 0,
+        part: 0,
+        positions: &positions,
+        normals: &normals,
+        uvs: &uvs,
+        indices: &indices,
+    }]);
+    let mat_idx = scene.materials.len() as u32;
+    scene.materials.push("__DESERT_GROUND__#b8a282".to_string());
+    let mesh_idx = scene.meshes.len() as u32;
+    scene.meshes.push(std::sync::Arc::new(cooked));
+    let inst_idx = scene.instances.len() as u32;
+    scene.instances.push(wts_world::build::Instance {
+        position: [center[0], skirt_y, center[2]],
+        basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    });
+    scene.draws.push(wts_world::build::Draw {
+        mesh: mesh_idx,
+        submesh: 0,
+        instance: inst_idx,
+        material: mat_idx,
+    });
 }
 
 fn pick_spawn_node(loaded: &wts_world::Loaded) -> Option<[f64; 3]> {
@@ -1401,12 +1676,40 @@ fn safe_render_size(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct WorldStartOptions {
+    truck_id: String,
+    start_city: String,
+    res_scale: u32,     // 75, 85, or 100
+    preset: u32,        // 0=Low, 1=Medium, 2=High
+    sector_limit: usize, // 1, 2, or 4
+    ai_count: usize,    // 0, 4, 6, or 10
+    fov_deg: f64,       // 50..85
+    steer_sens: f64,    // 0.4..1.8
+}
+
+impl Default for WorldStartOptions {
+    fn default() -> Self {
+        Self {
+            truck_id: "kenworth_w900".to_string(),
+            start_city: String::new(),
+            res_scale: 100,
+            preset: 1,
+            sector_limit: 4,
+            ai_count: 6,
+            fov_deg: 60.0,
+            steer_sens: 1.0,
+        }
+    }
+}
+
 fn start_world_inner(
     game_dir: &str,
     cache_dir: &str,
     window: *mut c_void,
     width: u32,
     height: u32,
+    opts: &WorldStartOptions,
 ) -> Result<(WorldSession, String), String> {
     use wts_cook::Cache;
     use wts_formats::defs::WorldDefs;
@@ -1438,15 +1741,26 @@ fn start_world_inner(
         return Err(format!("No sectors found under /map/{map_name}"));
     }
 
+    let render_radius = match opts.preset {
+        0 => 700.0,
+        2 => 1150.0,
+        _ => MALI_SAFE_MODE.radius,
+    };
+    let sector_limit = opts.sector_limit.clamp(1, 4);
+    let ai_count = opts.ai_count.min(10);
+    let fov_deg = opts.fov_deg.clamp(50.0, 85.0);
+    let steer_sens = opts.steer_sens.clamp(0.4, 1.8);
+    let res_scale = opts.res_scale.clamp(60, 100);
+
     let sp = mbd.body.start_position;
-    let radius = MALI_SAFE_MODE.radius;
-    let margin = 200.0;
+    let radius = render_radius;
+    let preload_half = 2500.0;
     let mut center = [f64::from(sp[0]), f64::from(sp[1]) + 16.0, f64::from(sp[2])];
     let mut chosen_sectors = index.sectors_in([
-        center[0] - (radius + margin),
-        center[2] - (radius + margin),
-        center[0] + (radius + margin),
-        center[2] + (radius + margin),
+        center[0] - preload_half,
+        center[2] - preload_half,
+        center[0] + preload_half,
+        center[2] + preload_half,
     ]);
 
     // If MBD start misses all sectors, scan evenly across the map for a richly populated sector.
@@ -1521,23 +1835,24 @@ fn start_world_inner(
 
     if let Some(np) = pick_spawn_node(&loaded) {
         center = [np[0], np[1] + 16.0, np[2]];
-        // Include neighboring sectors if the picked spawn node lies close to a sector edge.
+        // Preload up to 2x2 adjacent sectors immediately around the picked spawn node.
         let mut near = index.sectors_in([
-            center[0] - (radius + margin),
-            center[2] - (radius + margin),
-            center[0] + (radius + margin),
-            center[2] + (radius + margin),
+            center[0] - preload_half,
+            center[2] - preload_half,
+            center[0] + preload_half,
+            center[2] + preload_half,
         ]);
-        near.truncate(4);
+        near.truncate(sector_limit);
         if near.len() > chosen_sectors.len() {
             if let Ok(more) = wts_world::map::load(&vfs, &jobs, map_name, &near) {
                 loaded = more;
+                chosen_sectors = near;
             }
         }
     }
 
     let area = Area { center, radius };
-    let scene = wts_world::build::build_with_plant_cap(
+    let mut scene = wts_world::build::build_with_plant_cap(
         &vfs,
         &jobs,
         &cache,
@@ -1546,11 +1861,14 @@ fn start_world_inner(
         area,
         MALI_SAFE_MODE.plant_cap,
     );
+    let skirt_y = (lowest_world_y(&loaded, center[1]) - 16.0).min(center[1] - 48.0);
+    add_desert_ground_skirt(&mut scene, center, skirt_y);
     let flat = wts_render::scene::flatten(&scene, &vfs, &jobs, &cache);
 
-    // Mali safe mode: cap internal resolution to 854x480 (orientation-preserving), disable
-    // SSAO/shadows/mesh shaders, and rely on non-sparse GpuOnly buffers when ctx.sparse is false.
-    let (render_w, render_h) = safe_render_size(width, height);
+    // Mali safe mode: cap internal resolution to 854x480 (orientation-preserving) and scale by user setting.
+    let (base_rw, base_rh) = safe_render_size(width, height);
+    let render_w = (((base_rw * res_scale) / 100).clamp(320, 1280)) & !1;
+    let render_h = (((base_rh * res_scale) / 100).clamp(240, 720)) & !1;
     let render_cfg = RenderConfig {
         ssao: MALI_SAFE_MODE.ssao,
         shadow: ShadowConfig {
@@ -1607,6 +1925,10 @@ fn start_world_inner(
         renderer.set_sky(wts_render::sky::SkyState::default());
         (fallback_daylight(fb_dir), "clim=fb sky=proc".to_string())
     };
+    let mut dl = dl;
+    dl.fog_curve[0] = dl.fog_curve[0].min(360.0);
+    dl.fog_curve[1] = dl.fog_curve[1].max(0.00075);
+    dl.sky_fog_density = dl.sky_fog_density.max(0.0004);
     renderer.set_daylight(Some(dl));
 
     // Pin exposure against the active daylight luminance so missing black terrain/sky voids
@@ -1662,17 +1984,41 @@ fn start_world_inner(
     if !jobs_catalog.jobs.is_empty() {
         jobs_catalog.active_idx = Some(0);
     }
-    let cab_anim_ready = vfs.contains("/vehicle/truck/kenworth_w900/interior/anim.pmd")
-        || vfs.contains("/vehicle/truck/kenworth.w900/interior/anim.pmd");
-    let audio_ogg = world_systems::extract_legacy_ogg(&vfs, cache_dir);
+    let (audio_ogg, audio_vfs) = match world_systems::extract_legacy_ogg(&vfs, cache_dir) {
+        Some((disk, vpath)) => (Some(disk), Some(vpath)),
+        None => (None, None),
+    };
 
-    let (truck_state, trailer, ai_agents, truck_note) = match truck::assemble_fleet_chunk(
-        &vfs, &cache, &ground, spawn_pos, spawn_yaw, true, 6,
+    let (
+        truck_state,
+        trailer,
+        ai_agents,
+        glass_inst,
+        cab_interior_inst,
+        cab_interior_offset,
+        cab_diag,
+        cab_tag,
+        swheel_inst,
+        swheel_local,
+        swheel_path,
+        swheel_flat_xz,
+        truck_note,
+    ) = match truck::assemble_fleet_chunk_for_truck(
+        &vfs,
+        &cache,
+        &ground,
+        spawn_pos,
+        spawn_yaw,
+        true,
+        ai_count,
+        &opts.truck_id,
     ) {
-        Some((assembled, tr, ai)) => {
-            if renderer.add_dynamic(assembled.chunk).is_ok() {
+        Some(fleet) => {
+            if renderer.add_dynamic(fleet.truck.chunk).is_ok() {
                 let _ = renderer.flush_uploads();
                 let cy_rad = spawn_yaw.to_radians();
+                let coupled = fleet.trailer.as_ref().is_some_and(|tr| tr.coupled);
+                let (back_dist, cam_h) = if coupled { (18.5, 6.2) } else { (13.5, 4.6) };
                 let st = truck::TruckState {
                     pos: spawn_pos,
                     yaw_deg: spawn_yaw,
@@ -1680,43 +2026,88 @@ fn start_world_inner(
                     steer_rad: 0.0,
                     wheel_spin_rad: 0.0,
                     chase_pos: [
-                        spawn_pos[0] - cy_rad.sin() * 13.5,
-                        spawn_pos[1] + 4.6,
-                        spawn_pos[2] + cy_rad.cos() * 13.5,
+                        spawn_pos[0] - cy_rad.sin() * back_dist,
+                        spawn_pos[1] + cam_h,
+                        spawn_pos[2] + cy_rad.cos() * back_dist,
                     ],
                     chase_yaw_deg: spawn_yaw,
-                    label: assembled.label,
-                    variant_name: assembled.variant_name,
-                    wheel_count: assembled.wheel_locs.len(),
-                    wheel_info: assembled.wheel_info,
-                    bound_tex: assembled.bound_tex,
-                    dyn_draws: assembled.dyn_draws,
-                    dyn_tris: assembled.dyn_tris,
-                    hidden_draws: assembled.hidden_draws,
+                    label: fleet.truck.label,
+                    variant_name: fleet.truck.variant_name,
+                    wheel_count: fleet.truck.wheel_locs.len(),
+                    wheel_info: fleet.truck.wheel_info,
+                    bound_tex: fleet.truck.bound_tex,
+                    dyn_draws: fleet.truck.dyn_draws,
+                    dyn_tris: fleet.truck.dyn_tris,
+                    hidden_draws: fleet.truck.hidden_draws,
                     wheelbase: 5.2,
-                    wheel_radius: assembled.wheel_radius,
-                    wheels: assembled.wheel_instances,
+                    wheel_radius: fleet.truck.wheel_radius,
+                    wheels: fleet.truck.wheel_instances,
                     throttle: 0.0,
                     brake: 0.0,
                     steer_in: 0.0,
                     cam_mode: 1, // 0=FREE, 1=CHASE, 2=CAB
+                    cab_eye_local: fleet.cab_eye_local,
+                    steer_sens,
                 };
                 renderer.set_dynamic_pose(st.pos, st.rotation_quat().to_array());
                 let note = st.debug_tag(st.chase_pos);
-                (Some(st), tr, ai, note)
+                (
+                    Some(st),
+                    fleet.trailer,
+                    fleet.ai_agents,
+                    fleet.glass_inst,
+                    fleet.cab_interior_inst,
+                    fleet.cab_interior_offset,
+                    fleet.cab_diag,
+                    fleet.cab_tag,
+                    fleet.swheel_inst,
+                    fleet.swheel_local,
+                    fleet.swheel_path,
+                    fleet.swheel_flat_xz,
+                    note,
+                )
             } else {
-                (None, None, Vec::new(), "truck=err(add_dyn)".to_string())
+                (
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    glam::Vec3::ZERO,
+                    String::new(),
+                    "ext",
+                    None,
+                    glam::Vec3::ZERO,
+                    None,
+                    true,
+                    "truck=err(add_dyn)".to_string(),
+                )
             }
         }
-        None => (None, None, Vec::new(), "truck=none".to_string()),
+        None => (
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            glam::Vec3::ZERO,
+            String::new(),
+            "ext",
+            None,
+            glam::Vec3::ZERO,
+            None,
+            true,
+            "truck=none".to_string(),
+        ),
     };
 
     let cam = if let Some(ref st) = truck_state {
+        let coupled = trailer.as_ref().is_some_and(|tr| tr.coupled);
         Camera {
             position: st.chase_pos,
             yaw: st.chase_yaw_deg,
-            pitch: 12.0, // Positive pitch looks DOWN in wts-render (forward.y = -sin(pitch)).
-            fov_y: 60.0,
+            pitch: if coupled { 14.0 } else { 12.0 }, // Positive pitch looks DOWN in wts-render.
+            fov_y: fov_deg as f32,
             near: 0.2,
             roll: 0.0,
         }
@@ -1725,7 +2116,7 @@ fn start_world_inner(
             position: center,
             yaw: 0.0,
             pitch: 4.0,
-            fov_y: 60.0,
+            fov_y: fov_deg as f32,
             near: 0.2,
             roll: 0.0,
         }
@@ -1762,8 +2153,12 @@ fn start_world_inner(
         .as_deref()
         .map(|p| format!("|audio={p}"))
         .unwrap_or_default();
+    let ogg_note = audio_vfs
+        .as_deref()
+        .map(|p| format!(" ogg={p}"))
+        .unwrap_or_default();
     let diag = format!(
-        "{sec_stem} {truck_note} safe=1 pm={mode_name} {climate_note} exp={exp:.2} {px_note}{miss_note}"
+        "{sec_stem} {truck_note} cab={cab_tag}{ogg_note} safe=1 pm={mode_name} {climate_note} exp={exp:.2} {px_note}{miss_note}"
     );
     let summary = format!(
         "OK|{}|{diag}|draws={}|tris={}|tex={} (miss {})|render={}x{}|mbd=({:.0},{:.0},{:.0}){audio_note}",
@@ -1785,9 +2180,9 @@ fn start_world_inner(
         .collect();
     let stream_index = wts_stream::SectorIndex::from_ids(stream_ids);
     let stream_cfg = wts_stream::StreamConfig {
-        // 2x2 neighborhood preload on 4000m SCS sectors, strictly capped to 4 sectors / 512 MB.
-        load_radius: 2_400.0,
-        unload_radius: 3_200.0,
+        // Preload any existing adjacent sector within 1500 m of a sector boundary (capped to 4 sectors / 512 MB).
+        load_radius: 1_500.0,
+        unload_radius: 2_200.0,
         budget_bytes: 512 * 1024 * 1024,
         ..wts_stream::StreamConfig::default()
     };
@@ -1801,13 +2196,23 @@ fn start_world_inner(
     // Run update twice so events pushed by begin_load() drain immediately.
     streamer.update(wp, glam::DVec3::ZERO, 0.016, &mut stream_loader);
     streamer.update(wp, glam::DVec3::ZERO, 0.016, &mut stream_loader);
-    stream_loader.dirty = false;
     let mut active_sectors: Vec<wts_stream::SectorId> = chosen_sectors
         .iter()
         .map(|s| wts_stream::SectorId::new(s.x, s.z))
         .collect();
     active_sectors.sort_unstable();
+    let mut init_ready: Vec<wts_stream::SectorId> = streamer.ready().collect();
+    init_ready.sort_by(|a, b| {
+        a.ground_distance(wp)
+            .partial_cmp(&b.ground_distance(wp))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    init_ready.truncate(4);
+    init_ready.sort_unstable();
+    // Keep dirty=true if streamer already wants more neighbors than were loaded at startup.
+    stream_loader.dirty = !init_ready.is_empty() && init_ready != active_sectors;
 
+    let init_job_dist_rem_mi = jobs_catalog.active().map_or(0.0, |j| j.dist_mi);
     Ok((
         WorldSession {
             #[cfg(target_os = "android")]
@@ -1842,20 +2247,231 @@ fn start_world_inner(
             ai_agents,
             cab_look_yaw: 0.0,
             cab_look_pitch: 0.0,
-            cab_anim_ready,
+            glass_inst,
+            cab_interior_inst,
+            cab_interior_offset,
+            cab_diag,
+            cab_tag,
+            swheel_inst,
+            swheel_local,
+            swheel_path,
+            swheel_flat_xz,
+            truck_id: opts.truck_id.clone(),
+            sector_limit,
+            ai_count,
+            fov_deg,
+            steer_sens,
+            render_radius,
+            job_dist_rem_mi: init_job_dist_rem_mi,
+            job_last_pos: focus_pos,
+            pending_job_payout: 0,
             audio_ogg,
+            audio_vfs,
+            all_cities: Vec::new(),
+            all_cities_idx: 0,
         },
         summary,
     ))
 }
 
+/// Extracts real ATS 1.32 splash logos, loading screen art, desktop icon, and menu music
+/// from `base.scs` / `core.scs` into `out_dir`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ots_world_start(
+pub unsafe extern "C" fn ots_extract_ui_assets(
+    game_dir: *const c_char,
+    out_dir: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if game_dir.is_null() || out_dir.is_null() {
+            write_out(out_buf, out_len, "ERROR|Null path");
+            return -1;
+        }
+        let g = match unsafe { CStr::from_ptr(game_dir) }.to_str() {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                write_out(out_buf, out_len, "ERROR|Invalid game_dir");
+                return -1;
+            }
+        };
+        let o = match unsafe { CStr::from_ptr(out_dir) }.to_str() {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                write_out(out_buf, out_len, "ERROR|Invalid out_dir");
+                return -1;
+            }
+        };
+        let res = ui_assets::extract_ats_ui_assets(g, o);
+        write_out(out_buf, out_len, &res);
+        if res.starts_with("OK|") { 0 } else { -2 }
+    })
+}
+
+/// Scans `base.scs`, `core.scs`, and `locale.scs` and exports `ats132_ui_fixture.zip`
+/// (strictly under 7.5 MB and 440 entries, Deflate-compressed) to `/sdcard/Download/`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_export_ui_fixture(
+    game_dir: *const c_char,
+    fallback_dir: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if game_dir.is_null() {
+            write_out(out_buf, out_len, "ERROR|Null game_dir");
+            return -1;
+        }
+        let g = match unsafe { CStr::from_ptr(game_dir) }.to_str() {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                write_out(out_buf, out_len, "ERROR|Invalid game_dir");
+                return -1;
+            }
+        };
+        let fb = if fallback_dir.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(fallback_dir) }
+                .to_str()
+                .unwrap_or("")
+                .trim()
+        };
+        let res = ui_assets::export_ats_ui_fixture(g, fb);
+        write_out(out_buf, out_len, &res);
+        if res.starts_with("OK|") { 0 } else { -2 }
+    })
+}
+
+/// Discovers playable ATS 1.32 trucks in `game_dir` (format: `id|Label\n...`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_discover_trucks(
+    game_dir: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if game_dir.is_null() {
+            write_out(out_buf, out_len, "kenworth_w900|Kenworth W900");
+            return -1;
+        }
+        let dir_str = match unsafe { CStr::from_ptr(game_dir) }.to_str() {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                write_out(out_buf, out_len, "kenworth_w900|Kenworth W900");
+                return -1;
+            }
+        };
+        let Ok(vfs) = Vfs::open(Path::new(dir_str)) else {
+            write_out(out_buf, out_len, "kenworth_w900|Kenworth W900");
+            return -2;
+        };
+        let trucks = world_systems::discover_trucks(&vfs);
+        let text = trucks
+            .iter()
+            .map(|(id, label)| format!("{id}|{label}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_out(out_buf, out_len, &text);
+        trucks.len() as i32
+    })
+}
+
+/// Lists all verified ATS 1.32 cities whose map sectors exist and contain road nodes.
+/// Format: `name|x|y|z\n...`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_list_cities(
+    game_dir: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if game_dir.is_null() {
+            write_out(out_buf, out_len, "");
+            return -1;
+        }
+        let dir_str = match unsafe { CStr::from_ptr(game_dir) }.to_str() {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                write_out(out_buf, out_len, "");
+                return -1;
+            }
+        };
+        let Ok(vfs) = Vfs::open(Path::new(dir_str)) else {
+            write_out(out_buf, out_len, "");
+            return -2;
+        };
+        let map_name = if vfs.contains("/map/usa.mbd") {
+            "usa"
+        } else if vfs.contains("/map/europe.mbd") {
+            "europe"
+        } else {
+            write_out(out_buf, out_len, "");
+            return -3;
+        };
+        let index = wts_world::MapIndex::open(&vfs, map_name);
+        let cities = world_systems::scan_all_map_cities(&vfs, map_name, &index);
+        let text = cities
+            .iter()
+            .map(|c| format!("{}|{:.0}|{:.0}|{:.0}", c.name, c.pos[0], c.pos[1], c.pos[2]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_out(out_buf, out_len, &text);
+        cities.len() as i32
+    })
+}
+
+/// Lists parsed ATS 1.32 Quick Jobs (format: `cargo|company|dist_mi|pay_usd\n...`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_list_jobs(
+    game_dir: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if game_dir.is_null() {
+            write_out(out_buf, out_len, "");
+            return -1;
+        }
+        let dir_str = match unsafe { CStr::from_ptr(game_dir) }.to_str() {
+            Ok(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                write_out(out_buf, out_len, "");
+                return -1;
+            }
+        };
+        let Ok(vfs) = Vfs::open(Path::new(dir_str)) else {
+            write_out(out_buf, out_len, "");
+            return -2;
+        };
+        let cat = world_systems::QuickJobCatalog::load(&vfs);
+        let text = cat
+            .jobs
+            .iter()
+            .map(|j| format!("{}|{}|{:.0}|{}", j.cargo, j.company, j.dist_mi, j.pay_usd))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_out(out_buf, out_len, &text);
+        cat.jobs.len() as i32
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ots_world_start_ex(
     game_dir: *const c_char,
     cache_dir: *const c_char,
+    truck_id: *const c_char,
+    start_city: *const c_char,
     window: *mut c_void,
     width: u32,
     height: u32,
+    res_scale: u32,
+    preset: u32,
+    sector_limit: u32,
+    ai_count: u32,
+    fov_deg: f32,
+    steer_sens: f32,
     out_buf: *mut c_char,
     out_len: usize,
 ) -> *mut c_void {
@@ -1878,9 +2494,41 @@ pub unsafe extern "C" fn ots_world_start(
                 return std::ptr::null_mut();
             }
         };
-        match start_world_inner(game_str, cache_str, window, width, height) {
-            Ok((session, summary)) => {
-                write_out(out_buf, out_len, &summary);
+        let truck_str = if truck_id.is_null() {
+            "kenworth_w900"
+        } else {
+            unsafe { CStr::from_ptr(truck_id) }
+                .to_str()
+                .unwrap_or("kenworth_w900")
+        };
+        let city_str = if start_city.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(start_city) }
+                .to_str()
+                .unwrap_or("")
+        };
+        let opts = WorldStartOptions {
+            truck_id: truck_str.to_string(),
+            start_city: city_str.to_string(),
+            res_scale: if res_scale == 0 { 100 } else { res_scale },
+            preset,
+            sector_limit: if sector_limit == 0 { 4 } else { sector_limit as usize },
+            ai_count: ai_count as usize,
+            fov_deg: if fov_deg <= 0.0 { 60.0 } else { fov_deg as f64 },
+            steer_sens: if steer_sens <= 0.0 { 1.0 } else { steer_sens as f64 },
+        };
+        match start_world_inner(game_str, cache_str, window, width, height, &opts) {
+            Ok((mut session, summary)) => {
+                if !opts.start_city.is_empty() {
+                    let _ = session.teleport_to_city_name(&opts.start_city);
+                }
+                let sw_note = session
+                    .swheel_path
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').next())
+                    .unwrap_or("none");
+                write_out(out_buf, out_len, &format!("{summary}|sw={sw_note}"));
                 Box::into_raw(Box::new(session)) as *mut c_void
             }
             Err(msg) => {
@@ -1889,6 +2537,37 @@ pub unsafe extern "C" fn ots_world_start(
             }
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_world_start(
+    game_dir: *const c_char,
+    cache_dir: *const c_char,
+    window: *mut c_void,
+    width: u32,
+    height: u32,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> *mut c_void {
+    unsafe {
+        ots_world_start_ex(
+            game_dir,
+            cache_dir,
+            std::ptr::null(),
+            std::ptr::null(),
+            window,
+            width,
+            height,
+            100,
+            1,
+            4,
+            6,
+            60.0,
+            1.0,
+            out_buf,
+            out_len,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1929,6 +2608,9 @@ pub extern "C" fn ots_world_cycle_job(
         if let Some(ref mut tr) = s.trailer {
             tr.coupled = next.is_some();
         }
+        s.job_dist_rem_mi = next.as_ref().map_or(0.0, |j| j.dist_mi);
+        s.job_last_pos = s.truck.as_ref().map_or(s.cam.position, |t| t.pos);
+        s.pending_job_payout = 0;
         let msg = match next {
             Some(j) => format!("JOB: {} ({}, {:.0}mi, ${})", j.cargo, j.company, j.dist_mi, j.pay_usd),
             None => "JOB: free roam (trailer uncoupled)".to_string(),
@@ -1936,6 +2618,375 @@ pub extern "C" fn ots_world_cycle_job(
         write_out(out_buf, out_len, &msg);
         0
     })
+}
+
+/// Accepts a specific Quick Job by index (`-1` cancels / uncouples trailer).
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_world_set_job(
+    handle: *mut c_void,
+    job_idx: i32,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if handle.is_null() {
+            write_out(out_buf, out_len, "ERROR|Session not running");
+            return -1;
+        }
+        let s = unsafe { &mut *(handle as *mut WorldSession) };
+        if job_idx < 0 || (job_idx as usize) >= s.jobs_catalog.jobs.len() {
+            s.jobs_catalog.active_idx = None;
+            if let Some(ref mut tr) = s.trailer {
+                tr.coupled = false;
+            }
+            s.job_dist_rem_mi = 0.0;
+            write_out(out_buf, out_len, "JOB: free roam (trailer uncoupled)");
+            return 0;
+        }
+        s.jobs_catalog.active_idx = Some(job_idx as usize);
+        let j = s.jobs_catalog.jobs[job_idx as usize].clone();
+        if let Some(ref mut tr) = s.trailer {
+            tr.coupled = true;
+        }
+        s.job_dist_rem_mi = j.dist_mi;
+        s.job_last_pos = s.truck.as_ref().map_or(s.cam.position, |t| t.pos);
+        s.pending_job_payout = 0;
+        write_out(
+            out_buf,
+            out_len,
+            &format!("JOB: {} ({}, {:.0}mi, ${})", j.cargo, j.company, j.dist_mi, j.pay_usd),
+        );
+        0
+    })
+}
+
+/// Updates live camera FOV, steering sensitivity, sector limit, and AI count without restarting Vulkan.
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_world_apply_settings(
+    handle: *mut c_void,
+    fov_deg: f32,
+    steer_sens: f32,
+    sector_limit: u32,
+    ai_count: u32,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        let s = unsafe { &mut *(handle as *mut WorldSession) };
+        s.fov_deg = (fov_deg as f64).clamp(50.0, 85.0);
+        s.cam.fov_y = s.fov_deg as f32;
+        s.steer_sens = (steer_sens as f64).clamp(0.4, 1.8);
+        if let Some(ref mut t) = s.truck {
+            t.steer_sens = s.steer_sens;
+        }
+        s.sector_limit = (sector_limit as usize).clamp(1, 4);
+        s.ai_count = (ai_count as usize).min(10);
+    }));
+}
+
+impl WorldSession {
+    fn teleport_to_city_info(&mut self, city: &world_systems::CityInfo) -> Result<String, String> {
+        let radius = self.render_radius;
+        let preload_half = 2500.0;
+        let mut selected = self.map_index.sectors_in([
+            city.pos[0] - preload_half,
+            city.pos[2] - preload_half,
+            city.pos[0] + preload_half,
+            city.pos[2] + preload_half,
+        ]);
+        if selected.is_empty() {
+            return Err(format!("{} (no sector found)", city.name));
+        }
+        // Sort so the city's own sector and its closest neighbors are always first.
+        let target_sec = wts_stream::WorldPos(glam::DVec3::from_array(city.pos)).sector();
+        selected.sort_by_key(|sn| {
+            let dx = (sn.x - target_sec.x).abs();
+            let dz = (sn.z - target_sec.z).abs();
+            dx + dz
+        });
+        selected.truncate(self.sector_limit);
+        // Try multi-sector batch load first; if any neighbor fails, fall back to valid sectors only
+        // (fixes Sacramento when an adjacent border sector fails to parse).
+        let (loaded, used_selected) = match wts_world::map::load(&self.vfs, &self.jobs, &self.map_name, &selected) {
+            Ok(l) => (l, selected.clone()),
+            Err(_) => {
+                let mut valid = Vec::new();
+                for sn in &selected {
+                    if wts_world::map::load(&self.vfs, &self.jobs, &self.map_name, &[*sn]).is_ok() {
+                        valid.push(*sn);
+                    }
+                }
+                if valid.is_empty() {
+                    return Err(format!("{} (load failed)", city.name));
+                }
+                let l = wts_world::map::load(&self.vfs, &self.jobs, &self.map_name, &valid)
+                    .map_err(|_| format!("{} (load failed)", city.name))?;
+                (l, valid)
+            }
+        };
+
+        let ground = truck::RoadGround::from_loaded(&loaded);
+        let (spawn_pos, spawn_yaw) = ground.pick_spawn(city.pos).unwrap_or((city.pos, 0.0));
+        let area = wts_world::Area {
+            center: [spawn_pos[0], spawn_pos[1] + 16.0, spawn_pos[2]],
+            radius,
+        };
+        let mut scene = wts_world::build::build_with_plant_cap(
+            &self.vfs,
+            &self.jobs,
+            &self.cache,
+            &self.defs,
+            &loaded,
+            area,
+            MALI_SAFE_MODE.plant_cap,
+        );
+        let skirt_y = (lowest_world_y(&loaded, spawn_pos[1]) - 16.0).min(spawn_pos[1] - 32.0);
+        add_desert_ground_skirt(&mut scene, spawn_pos, skirt_y);
+        let flat = wts_render::scene::flatten(&scene, &self.vfs, &self.jobs, &self.cache);
+        // Must clear dynamic.chunk before set_scene() calls clear(), otherwise add_dynamic() fails
+        // with "there is a moving object already" and the truck/trailer vanish in LA/Phoenix!
+        self.renderer.remove_dynamic();
+        self.renderer
+            .set_scene(&flat)
+            .map_err(|e| format!("CITY_ERR|{e:#}"))?;
+
+        self.ground = ground;
+        self.cities = world_systems::extract_cities(&loaded);
+        let coupled = self.trailer.as_ref().is_some_and(|tr| tr.coupled);
+        if let Some(ref mut t) = self.truck {
+            t.pos = spawn_pos;
+            t.yaw_deg = spawn_yaw;
+            t.speed = 0.0;
+            t.steer_rad = 0.0;
+            t.chase_yaw_deg = spawn_yaw;
+            t.steer_sens = self.steer_sens;
+            if t.cam_mode == 0 {
+                t.cam_mode = 1; // Ensure truck is centered in CHASE if coming from FREE cam.
+            }
+            self.cab_look_yaw = 0.0;
+            self.cab_look_pitch = 0.0;
+            let cy_rad = spawn_yaw.to_radians();
+            let (back_dist, cam_h) = if coupled { (18.5, 6.2) } else { (13.5, 4.6) };
+            t.chase_pos = [
+                spawn_pos[0] - cy_rad.sin() * back_dist,
+                spawn_pos[1] + cam_h,
+                spawn_pos[2] + cy_rad.cos() * back_dist,
+            ];
+            if let Some(fleet) = truck::assemble_fleet_chunk_for_truck(
+                &self.vfs,
+                &self.cache,
+                &self.ground,
+                t.pos,
+                t.yaw_deg,
+                coupled,
+                self.ai_count,
+                &self.truck_id,
+            ) {
+                if self.renderer.add_dynamic(fleet.truck.chunk).is_ok() {
+                    let _ = self.renderer.flush_uploads();
+                    t.cab_eye_local = fleet.cab_eye_local;
+                    t.wheels = fleet.truck.wheel_instances;
+                    t.wheel_radius = fleet.truck.wheel_radius;
+                    t.dyn_draws = fleet.truck.dyn_draws;
+                    t.dyn_tris = fleet.truck.dyn_tris;
+                    t.bound_tex = fleet.truck.bound_tex;
+                    self.trailer = fleet.trailer;
+                    self.ai_agents = fleet.ai_agents;
+                    self.glass_inst = fleet.glass_inst;
+                    self.cab_interior_inst = fleet.cab_interior_inst;
+                    self.cab_interior_offset = fleet.cab_interior_offset;
+                    self.cab_diag = fleet.cab_diag;
+                    self.cab_tag = fleet.cab_tag;
+                    self.swheel_inst = fleet.swheel_inst;
+                    self.swheel_local = fleet.swheel_local;
+                    self.swheel_path = fleet.swheel_path;
+                    self.swheel_flat_xz = fleet.swheel_flat_xz;
+                }
+            }
+            // Immediately sync truck pose, all 6 wheels, lamps, and coupled trailer straight onto the road.
+            t.step_with_trailer(0.0, &self.ground, &mut self.renderer, coupled);
+            if let Some(ref mut tr) = self.trailer {
+                tr.yaw_deg = spawn_yaw;
+                let (t_pos, t_basis) = tr.step(0.0, 0.0, spawn_yaw, t.rotation_quat());
+                self.renderer.set_dynamic_instance(
+                    tr.instance_index,
+                    t_pos.to_array(),
+                    t_basis.to_cols_array_2d(),
+                );
+            }
+            // Snap camera immediately behind the truck (or inside cab if already in CAB mode).
+            if t.cam_mode == 2 {
+                let (p, y, pt) = t.cab_camera(0.0, 0.0);
+                self.cam.position = p;
+                self.cam.yaw = y;
+                self.cam.pitch = pt;
+            } else {
+                self.cam.position = t.chase_pos;
+                self.cam.yaw = t.chase_yaw_deg;
+                self.cam.pitch = if coupled { 14.0 } else { 12.0 };
+            }
+            self.cam.fov_y = self.fov_deg as f32;
+        } else {
+            self.cam.position = [spawn_pos[0], spawn_pos[1] + 16.0, spawn_pos[2]];
+            self.cam.fov_y = self.fov_deg as f32;
+        }
+
+        let info = self.renderer.scene_info();
+        self.draws = info.draws;
+        self.tris = info.triangles;
+        self.textures = info.textures;
+        self.missing_tex = info.missing_textures;
+        self.sectors = loaded.sectors;
+        let mut new_active: Vec<wts_stream::SectorId> = used_selected
+            .iter()
+            .map(|sn| wts_stream::SectorId::new(sn.x, sn.z))
+            .collect();
+        new_active.sort_unstable();
+        self.active_sectors = new_active;
+        self.last_stream_pos = spawn_pos;
+        self.job_last_pos = spawn_pos;
+        self.stream_swaps += 1;
+
+        let wp = wts_stream::WorldPos(glam::DVec3::from_array(spawn_pos));
+        self.streamer
+            .update(wp, glam::DVec3::ZERO, 0.016, &mut self.stream_loader);
+        self.streamer
+            .update(wp, glam::DVec3::ZERO, 0.016, &mut self.stream_loader);
+        Ok(city.name.clone())
+    }
+
+    fn teleport_to_city_name(&mut self, name: &str) -> Result<String, String> {
+        if self.all_cities.is_empty() {
+            self.all_cities =
+                world_systems::scan_all_map_cities(&self.vfs, &self.map_name, &self.map_index);
+        }
+        let target = name.trim().to_ascii_lowercase();
+        let idx = self
+            .all_cities
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&target))
+            .ok_or_else(|| format!("city '{name}' not found"))?;
+        let city = self.all_cities[idx].clone();
+        self.all_cities_idx = (idx + 1) % self.all_cities.len();
+        self.teleport_to_city_info(&city)
+    }
+}
+
+/// Returns nearby road segments around the truck for the live 2D ATS GPS minimap.
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_world_minimap(
+    handle: *mut c_void,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if handle.is_null() {
+            write_out(out_buf, out_len, "");
+            return -1;
+        }
+        let s = unsafe { &*(handle as *const WorldSession) };
+        let (pos, yaw) = if let Some(ref t) = s.truck {
+            (t.pos, t.yaw_deg)
+        } else {
+            (s.cam.position, s.cam.yaw)
+        };
+        let payload = s.ground.minimap_payload(pos, yaw, 380.0, 140);
+        write_out(out_buf, out_len, &payload);
+        0
+    })
+}
+
+/// Fast-travels to the next verified ATS 1.32 city discovered from `/map/<name>/sec*.base`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_world_cycle_city(
+    handle: *mut c_void,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if handle.is_null() {
+            write_out(out_buf, out_len, "ERROR|Session not running");
+            return -1;
+        }
+        let s = unsafe { &mut *(handle as *mut WorldSession) };
+        if s.all_cities.is_empty() {
+            s.all_cities = world_systems::scan_all_map_cities(&s.vfs, &s.map_name, &s.map_index);
+            s.all_cities_idx = 0;
+        }
+        if s.all_cities.is_empty() {
+            write_out(out_buf, out_len, "CITY: none found");
+            return -2;
+        }
+        let city = s.all_cities[s.all_cities_idx % s.all_cities.len()].clone();
+        let display_idx = (s.all_cities_idx % s.all_cities.len()) + 1;
+        let total = s.all_cities.len();
+        s.all_cities_idx = (s.all_cities_idx + 1) % s.all_cities.len();
+        match s.teleport_to_city_info(&city) {
+            Ok(name) => {
+                write_out(out_buf, out_len, &format!("CITY: {name} ({display_idx}/{total})"));
+                0
+            }
+            Err(e) => {
+                write_out(out_buf, out_len, &format!("CITY: {e}"));
+                -4
+            }
+        }
+    })
+}
+
+/// Fast-travels to a specific named verified ATS 1.32 city.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_world_teleport_city(
+    handle: *mut c_void,
+    city_name: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        if handle.is_null() || city_name.is_null() {
+            write_out(out_buf, out_len, "ERROR|Invalid args");
+            return -1;
+        }
+        let name = match unsafe { CStr::from_ptr(city_name) }.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                write_out(out_buf, out_len, "ERROR|Invalid UTF-8 city name");
+                return -2;
+            }
+        };
+        let s = unsafe { &mut *(handle as *mut WorldSession) };
+        match s.teleport_to_city_name(name) {
+            Ok(c) => {
+                write_out(out_buf, out_len, &format!("CITY: {c}"));
+                0
+            }
+            Err(e) => {
+                write_out(out_buf, out_len, &format!("CITY: {e}"));
+                -3
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_world_audio_state(handle: *mut c_void, out_rpm: *mut f32, out_throttle: *mut f32) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        let s = unsafe { &*(handle as *const WorldSession) };
+        let (rpm, thr) = s
+            .truck
+            .as_ref()
+            .map_or((650.0, 0.0), |t| (t.rpm() as f32, t.throttle));
+        if !out_rpm.is_null() {
+            unsafe { *out_rpm = rpm };
+        }
+        if !out_throttle.is_null() {
+            unsafe { *out_throttle = thr };
+        }
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -1958,12 +3009,33 @@ pub extern "C" fn ots_world_step(
         let s = unsafe { &mut *(handle as *mut WorldSession) };
         let dt = dt.clamp(0.0, 0.1) as f64;
         let cam_mode = s.truck.as_ref().map_or(0, |t| t.cam_mode);
+        let trailer_coupled = s.trailer.as_ref().is_some_and(|tr| tr.coupled);
         let mut mph_note = String::new();
         let mut offroad_warn = false;
 
+        // Toggle exterior glass (hidden in CAB, visible in CHASE/FREE) and cab interior.
+        let hidden_pos = [0.0f32, -500.0, 0.0];
+        let origin_pos = [0.0f32, 0.0, 0.0];
+        let ident = glam::Mat3::IDENTITY.to_cols_array_2d();
+        if let Some(gi) = s.glass_inst {
+            s.renderer
+                .set_dynamic_instance(gi, if cam_mode == 2 { hidden_pos } else { origin_pos }, ident);
+        }
+        if let Some(ci) = s.cab_interior_inst {
+            s.renderer.set_dynamic_instance(
+                ci,
+                if cam_mode == 2 {
+                    s.cab_interior_offset.to_array()
+                } else {
+                    hidden_pos
+                },
+                ident,
+            );
+        }
+
         if cam_mode == 1 || cam_mode == 2 {
             if let Some(ref mut t) = s.truck {
-                t.step(dt, &s.ground, &mut s.renderer);
+                t.step_with_trailer(dt, &s.ground, &mut s.renderer, trailer_coupled);
                 // Road-corridor boundary safety: gently cap speed if far off asphalt.
                 let road_d = s.ground.nearest_dist(t.pos[0], t.pos[2]);
                 if road_d > 140.0 && road_d < f64::MAX {
@@ -1988,6 +3060,22 @@ pub extern "C" fn ots_world_step(
                         a_basis.to_cols_array_2d(),
                     );
                 }
+                if let Some(si_inst) = s.swheel_inst {
+                    if cam_mode == 2 {
+                        let sw_pos = s.cab_interior_offset + s.swheel_local;
+                        let wheel_ang = (t.steer_rad / 30.0_f64.to_radians()).clamp(-1.0, 1.0)
+                            * std::f64::consts::PI;
+                        let basis = truck::steering_wheel_basis(s.swheel_flat_xz, wheel_ang as f32);
+                        s.renderer.set_dynamic_instance(
+                            si_inst,
+                            sw_pos.to_array(),
+                            basis.to_cols_array_2d(),
+                        );
+                    } else {
+                        s.renderer
+                            .set_dynamic_instance(si_inst, hidden_pos, ident);
+                    }
+                }
                 if cam_mode == 2 {
                     s.cab_look_yaw = (s.cab_look_yaw + dyaw as f64).clamp(-65.0, 65.0);
                     s.cab_look_pitch = (s.cab_look_pitch + dpitch as f64).clamp(-30.0, 30.0);
@@ -2006,7 +3094,7 @@ pub extern "C" fn ots_world_step(
                     s.cab_look_pitch = 0.0;
                     s.cam.position = t.chase_pos;
                     s.cam.yaw = t.chase_yaw_deg;
-                    s.cam.pitch = 12.0; // Positive pitch looks DOWN in wts-render.
+                    s.cam.pitch = if trailer_coupled { 14.0 } else { 12.0 };
                     mph_note = format!(
                         "{:.0} MPH G{} {} | CHASE | ",
                         t.speed_mph(),
@@ -2014,8 +3102,31 @@ pub extern "C" fn ots_world_step(
                         t.rpm()
                     );
                 }
+                // Track active job distance (~1:20 ATS scale reflected in gameplay distance readout).
+                if s.jobs_catalog.active().is_some() {
+                    let jdx = t.pos[0] - s.job_last_pos[0];
+                    let jdz = t.pos[2] - s.job_last_pos[2];
+                    let step_m = (jdx * jdx + jdz * jdz).sqrt();
+                    if step_m < 250.0 {
+                        s.job_dist_rem_mi = (s.job_dist_rem_mi - (step_m * 20.0 / 1609.34)).max(0.0);
+                        if s.job_dist_rem_mi <= 0.05 {
+                            if let Some(j) = s.jobs_catalog.active().cloned() {
+                                s.pending_job_payout = j.pay_usd;
+                            }
+                            s.jobs_catalog.active_idx = None;
+                            if let Some(ref mut tr) = s.trailer {
+                                tr.coupled = false;
+                            }
+                        }
+                    }
+                    s.job_last_pos = t.pos;
+                }
             }
         } else {
+            if let Some(si_inst) = s.swheel_inst {
+                s.renderer
+                    .set_dynamic_instance(si_inst, hidden_pos, ident);
+            }
             s.cam.yaw = (s.cam.yaw + dyaw as f64).rem_euclid(360.0);
             s.cam.pitch = (s.cam.pitch + dpitch as f64).clamp(-85.0, 85.0);
 
@@ -2101,20 +3212,33 @@ pub extern "C" fn ots_world_step(
         let nav_city = world_systems::nearest_city(&s.cities, focus)
             .map(|(n, d, dir)| format!("{n} {d:.1}mi {dir}"))
             .unwrap_or_else(|| "highway".to_string());
-        let job_note = s
-            .jobs_catalog
-            .active()
-            .map(|j| format!("{} ${}", j.cargo, j.pay_usd))
-            .unwrap_or_else(|| "free".to_string());
+        let job_note = if s.pending_job_payout > 0 {
+            let pay = s.pending_job_payout;
+            s.pending_job_payout = 0;
+            format!("JOB_DONE|{pay}")
+        } else {
+            s.jobs_catalog
+                .active()
+                .map(|j| format!("{} {:.1}mi ${}", j.cargo, s.job_dist_rem_mi, j.pay_usd))
+                .unwrap_or_else(|| "free".to_string())
+        };
         let trl_note = match s.trailer {
             Some(ref tr) if tr.coupled => "TRL=ON",
             Some(_) => "TRL=OFF",
             None => "TRL=-",
         };
-        let cab_tag = if s.cab_anim_ready { "anim" } else { "ext" };
+        let cab_tag = s.cab_tag;
+        let vis_note = if let Some(ref t) = s.truck {
+            let dx = t.pos[0] - s.cam.position[0];
+            let dy = t.pos[1] - s.cam.position[1];
+            let dz = t.pos[2] - s.cam.position[2];
+            format!("truck_vis=({dx:.1},{dy:.1},{dz:.1})")
+        } else {
+            "truck_vis=none".to_string()
+        };
         let warn_note = if offroad_warn { " | OFF-ROAD" } else { "" };
         let msg = format!(
-            "{mph_note}GPU {:.1}ms cpu={cpu_ms:.1}ms pres={pres_ms:.1}ms{sk_note} | {sec_note}\ndraws {} | tris {} | tex {} ({} miss) | cab={cab_tag} AI={} {trl_note}\nNAV {nav_city} | JOB {job_note} | phys={}{warn_note}",
+            "{mph_note}GPU {:.1}ms cpu={cpu_ms:.1}ms pres={pres_ms:.1}ms{sk_note} | {sec_note}\ndraws {} | tris {} | tex {} ({} miss) | cab={cab_tag} AI={} {trl_note} | {vis_note}\nNAV {nav_city} | JOB {job_note} | phys={}{warn_note}",
             times.total_ms,
             s.draws,
             s.tris,
@@ -2130,8 +3254,8 @@ pub extern "C" fn ots_world_step(
 
 impl WorldSession {
     /// Drives upstream `wts_stream::Streamer` and reloads/unloads neighboring sectors when the
-    /// focus moves > 250 m or crosses a sector boundary. Strictly capped to 4 nearest sectors
-    /// inside a 512 MB budget for 8 GB RAM Mali stability.
+    /// focus moves > 250 m or crosses a sector boundary. Strictly capped to `self.sector_limit`
+    /// nearest sectors inside a 512 MB budget for 8 GB RAM Mali stability.
     fn maybe_stream_sectors(&mut self, focus: [f64; 3], dt: f64) {
         let dx = focus[0] - self.last_stream_pos[0];
         let dz = focus[2] - self.last_stream_pos[2];
@@ -2149,9 +3273,6 @@ impl WorldSession {
             .update(wp, glam::DVec3::ZERO, dt, &mut self.stream_loader);
         self.streamer
             .update(wp, glam::DVec3::ZERO, dt, &mut self.stream_loader);
-        if !self.stream_loader.dirty {
-            return;
-        }
         self.stream_loader.dirty = false;
 
         let mut ready: Vec<wts_stream::SectorId> = self.streamer.ready().collect();
@@ -2160,7 +3281,7 @@ impl WorldSession {
             let db = b.ground_distance(wp);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         });
-        ready.truncate(4);
+        ready.truncate(self.sector_limit);
         ready.sort_unstable();
         if ready.is_empty() || ready == self.active_sectors {
             return;
@@ -2182,7 +3303,7 @@ impl WorldSession {
         };
         let area = wts_world::Area {
             center: [focus[0], focus[1] + 16.0, focus[2]],
-            radius: MALI_SAFE_MODE.radius,
+            radius: self.render_radius,
         };
         let scene = wts_world::build::build_with_plant_cap(
             &self.vfs,
@@ -2194,6 +3315,9 @@ impl WorldSession {
             MALI_SAFE_MODE.plant_cap,
         );
         let flat = wts_render::scene::flatten(&scene, &self.vfs, &self.jobs, &self.cache);
+        // Must clear dynamic.chunk before set_scene() calls clear(), otherwise add_dynamic() fails
+        // silently and the truck/trailer/AI vanish after sector reloads.
+        self.renderer.remove_dynamic();
         if self.renderer.set_scene(&flat).is_err() {
             return;
         }
@@ -2201,23 +3325,36 @@ impl WorldSession {
         self.ground = truck::RoadGround::from_loaded(&loaded);
         self.cities = world_systems::extract_cities(&loaded);
         let coupled = self.trailer.as_ref().is_some_and(|tr| tr.coupled);
-        // `Renderer::set_scene` calls `clear()`, so re-attach truck + trailer + AI fleet cleanly.
+        // `Renderer::set_scene` calls `clear()`, so re-attach truck + glass + interior + swheel + trailer + AI fleet cleanly.
         if let Some(ref mut t) = self.truck {
-            if let Some((assembled, tr, ai)) = truck::assemble_fleet_chunk(
+            if let Some(fleet) = truck::assemble_fleet_chunk_for_truck(
                 &self.vfs,
                 &self.cache,
                 &self.ground,
                 t.pos,
                 t.yaw_deg,
                 coupled,
-                6,
+                self.ai_count,
+                &self.truck_id,
             ) {
-                if self.renderer.add_dynamic(assembled.chunk).is_ok() {
+                if self.renderer.add_dynamic(fleet.truck.chunk).is_ok() {
                     let _ = self.renderer.flush_uploads();
                     self.renderer
                         .set_dynamic_pose(t.pos, t.rotation_quat().to_array());
-                    self.trailer = tr;
-                    self.ai_agents = ai;
+                    t.cab_eye_local = fleet.cab_eye_local;
+                    t.wheels = fleet.truck.wheel_instances;
+                    t.wheel_radius = fleet.truck.wheel_radius;
+                    self.trailer = fleet.trailer;
+                    self.ai_agents = fleet.ai_agents;
+                    self.glass_inst = fleet.glass_inst;
+                    self.cab_interior_inst = fleet.cab_interior_inst;
+                    self.cab_interior_offset = fleet.cab_interior_offset;
+                    self.cab_diag = fleet.cab_diag;
+                    self.cab_tag = fleet.cab_tag;
+                    self.swheel_inst = fleet.swheel_inst;
+                    self.swheel_local = fleet.swheel_local;
+                    self.swheel_path = fleet.swheel_path;
+                    self.swheel_flat_xz = fleet.swheel_flat_xz;
                 }
             }
         }
@@ -2326,5 +3463,51 @@ mod tests {
         assert_eq!(safe_render_size(2400, 1080), (854, 480));
         assert_eq!(safe_render_size(1080, 2400), (480, 854));
         assert_eq!(safe_render_size(640, 360), (640, 360));
+    }
+
+    #[test]
+    fn engine_ogg_scorer_prefers_idle_loop_over_oneshots() {
+        let idle = world_systems::score_engine_ogg("/sound/truck/kenworth_w900/int/idle.ogg");
+        let loaded = world_systems::score_engine_ogg("/sound/truck/kenworth_w900/ext/eng_1200.ogg");
+        let start = world_systems::score_engine_ogg("/sound/truck/kenworth_w900/int/start.ogg");
+        let horn = world_systems::score_engine_ogg("/sound/truck/kenworth_w900/ext/horn.ogg");
+        assert!(idle > loaded);
+        assert!(loaded > 0);
+        assert!(start < 0);
+        assert!(horn < 0);
+    }
+
+    #[test]
+    fn streamer_preloads_north_sector_from_nogales() {
+        use wts_stream::{SectorId, SectorIndex, StreamConfig, Streamer, WorldPos};
+        let ids = vec![
+            SectorId::new(-19, 9), // Nogales
+            SectorId::new(-19, 8), // North of Nogales
+            SectorId::new(-18, 9),
+            SectorId::new(-18, 8),
+        ];
+        let index = SectorIndex::from_ids(ids);
+        let cfg = StreamConfig {
+            load_radius: 2_400.0,
+            unload_radius: 3_200.0,
+            budget_bytes: 512 * 1024 * 1024,
+            ..StreamConfig::default()
+        };
+        let mut streamer = Streamer::new(&index, cfg);
+        let mut loader = AndroidStreamLoader::new();
+        // Drive near the north edge of sec-0019+0009 (z = 9*4000 + 800 = 36800).
+        let wp = WorldPos(glam::DVec3::new(-74000.0, 20.0, 36800.0));
+        streamer.update(wp, glam::DVec3::ZERO, 0.016, &mut loader);
+        streamer.update(wp, glam::DVec3::ZERO, 0.016, &mut loader);
+        let ready: Vec<SectorId> = streamer.ready().collect();
+        assert!(
+            ready.contains(&SectorId::new(-19, 9)),
+            "expected sec-0019+0009 ready, got {ready:?}"
+        );
+        assert!(
+            ready.contains(&SectorId::new(-19, 8)),
+            "expected sec-0019+0008 preloaded north of Nogales, got {ready:?}"
+        );
+        assert!(ready.len() <= 4);
     }
 }

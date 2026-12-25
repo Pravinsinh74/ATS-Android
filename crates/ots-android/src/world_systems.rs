@@ -92,6 +92,145 @@ pub fn extract_cities(loaded: &Loaded) -> Vec<CityInfo> {
     out
 }
 
+/// Scans the map index for verified `ItemData::City` items whose sector exists in `index`
+/// and contains at least one `ItemData::Road` segment (preventing broken/roadless city teleports).
+/// Major hub cities are ordered first so the user can jump straight onto long highways.
+pub fn scan_all_map_cities(
+    vfs: &Vfs,
+    map_name: &str,
+    index: &wts_world::MapIndex,
+) -> Vec<CityInfo> {
+    use std::collections::HashSet;
+    use wts_formats::map::files::Sector;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<CityInfo> = Vec::new();
+    for sn in &index.sectors {
+        let path = format!("map/{map_name}/{}.base", sn.stem);
+        let Ok(bytes) = vfs.read(&path) else {
+            continue;
+        };
+        let Ok(sec) = Sector::parse(&bytes) else {
+            continue;
+        };
+        let has_roads = sec.items.iter().any(|it| matches!(it.data, ItemData::Road(_)));
+        if !has_roads {
+            continue;
+        }
+        // Only keep cities whose own world sector also exists in the map index.
+        for item in &sec.items {
+            if let ItemData::City(c) = &item.data {
+                if let Some(n) = sec.nodes.iter().find(|n| n.uid == c.node_uid) {
+                    let name = wts_formats::token_text(c.city.0);
+                    if name.is_empty() || !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    let pos = node_position(n);
+                    let target_sec = wts_stream::WorldPos(glam::DVec3::from_array(pos)).sector();
+                    let target_exists = index
+                        .sectors
+                        .iter()
+                        .any(|s| s.x == target_sec.x && s.z == target_sec.z);
+                    if !target_exists {
+                        continue;
+                    }
+                    // Verify the target sector is readable and parseable before offering teleport.
+                    let ok_target = if target_sec.x == sn.x && target_sec.z == sn.z {
+                        true
+                    } else if let Some(tsn) = index
+                        .sectors
+                        .iter()
+                        .find(|s| s.x == target_sec.x && s.z == target_sec.z)
+                    {
+                        let tp = format!("map/{map_name}/{}.base", tsn.stem);
+                        vfs.read(&tp)
+                            .ok()
+                            .and_then(|tb| Sector::parse(&tb).ok())
+                            .is_some_and(|tsec| {
+                                tsec.items
+                                    .iter()
+                                    .any(|it| matches!(it.data, ItemData::Road(_)))
+                            })
+                    } else {
+                        false
+                    };
+                    if ok_target {
+                        out.push(CityInfo { name, pos });
+                    }
+                }
+            }
+        }
+    }
+
+    const PRIORITY: &[&str] = &[
+        "tucson",
+        "phoenix",
+        "los_angeles",
+        "las_vegas",
+        "albuquerque",
+        "san_diego",
+        "flagstaff",
+        "yuma",
+        "sacramento",
+        "san_francisco",
+        "nogales",
+    ];
+    let rank = |name: &str| -> usize {
+        PRIORITY
+            .iter()
+            .position(|&p| p == name)
+            .unwrap_or(PRIORITY.len())
+    };
+    out.sort_by(|a, b| rank(&a.name).cmp(&rank(&b.name)).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Discovers playable ATS 1.32 trucks present in VFS (`/vehicle/truck/<id>/truck.pmd`).
+pub fn discover_trucks(vfs: &Vfs) -> Vec<(String, String)> {
+    let known = [
+        ("kenworth_w900", "Kenworth W900"),
+        ("kenworth_t680", "Kenworth T680"),
+        ("peterbilt_389", "Peterbilt 389"),
+        ("peterbilt_579", "Peterbilt 579"),
+    ];
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (id, label) in known {
+        let dot = id.replace('_', ".");
+        if vfs.contains(&format!("/vehicle/truck/{id}/truck.pmd"))
+            || vfs.contains(&format!("/vehicle/truck/{dot}/truck.pmd"))
+        {
+            found.push((id.to_string(), label.to_string()));
+        }
+    }
+    // Also pick up any extra installed truck mods/directories with truck.pmd.
+    let (_, mut dirs) = vfs.list("/vehicle/truck");
+    dirs.sort();
+    for d in dirs {
+        let norm = d.replace('.', "_");
+        if found.iter().any(|(id, _)| id == &norm) {
+            continue;
+        }
+        if vfs.contains(&format!("/vehicle/truck/{d}/truck.pmd")) {
+            let nice = norm
+                .split('_')
+                .map(|w| {
+                    let mut c = w.chars();
+                    match c.next() {
+                        Some(f) => format!("{}{}", f.to_ascii_uppercase(), c.as_str()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            found.push((norm, nice));
+        }
+    }
+    if found.is_empty() {
+        found.push(("kenworth_w900".to_string(), "Kenworth W900".to_string()));
+    }
+    found
+}
+
 /// Returns `(city_name, distance_miles, compass_bearing)` for the nearest loaded city.
 pub fn nearest_city(cities: &[CityInfo], pos: [f64; 3]) -> Option<(String, f64, &'static str)> {
     let mut best: Option<(f64, &CityInfo)> = None;
@@ -369,51 +508,101 @@ pub fn step_ai_agent(
     (local_pos, Mat3::from_quat(local_rot))
 }
 
-/// Extracts one real legacy `.ogg` engine/truck clip from ATS 1.32 archives into `cache_dir`
-/// for Android `MediaPlayer` playback. Returns the absolute path on disk if found.
-pub fn extract_legacy_ogg(vfs: &Vfs, cache_dir: &str) -> Option<String> {
+/// Scores an ATS 1.32 `.ogg` filename for suitability as a seamless looping diesel engine sound.
+pub fn score_engine_ogg(vpath: &str) -> i32 {
+    let lower = vpath.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if !name.ends_with(".ogg") {
+        return i32::MIN;
+    }
+    let bad = [
+        "start", "stop", "horn", "air", "brake", "blink", "shift", "gear", "reverse",
+        "door", "wiper", "beep", "warn", "click", "tick", "switch", "menu", "ui_",
+        "crash", "scrape", "bump", "turbo_off", "retarder",
+    ];
+    if bad.iter().any(|b| name.contains(b)) {
+        return -100;
+    }
+    let mut score = 0i32;
+    if lower.contains("kenworth") || lower.contains("w900") {
+        score += 30;
+    }
+    if lower.contains("/engine/") || lower.contains("eng_") {
+        score += 25;
+    }
+    if name.contains("idle") {
+        score += 50;
+    }
+    if name.contains("loaded") || name.contains("rpm") || name.contains("1000") || name.contains("1200") {
+        score += 20;
+    }
+    if lower.contains("/int/") || name.contains("int_") {
+        score += 10;
+    }
+    if lower.contains("/ext/") || name.contains("ext_") {
+        score += 8;
+    }
+    if name.contains("loop") {
+        score += 15;
+    }
+    score
+}
+
+/// Extracts the best continuous legacy `.ogg` engine loop from ATS 1.32 archives into `cache_dir`.
+/// Returns `(disk_path, vfs_path)` if found.
+pub fn extract_legacy_ogg(vfs: &Vfs, cache_dir: &str) -> Option<(String, String)> {
     let roots = [
-        "/sound/truck/kenworth_w900/ext",
         "/sound/truck/kenworth_w900/int",
+        "/sound/truck/kenworth_w900/ext",
+        "/sound/truck/kenworth_w900",
         "/sound/truck/default",
         "/sound/truck",
         "/sound",
     ];
+    let mut best: Option<(i32, String)> = None;
     for root in roots {
         let (mut files, mut dirs) = vfs.list(root);
         files.sort();
-        if let Some(f) = files
-            .iter()
-            .find(|f| f.ends_with(".ogg") && (f.contains("idle") || f.contains("engine") || f.contains("rpm")))
-            .or_else(|| files.iter().find(|f| f.ends_with(".ogg")))
-        {
-            let vpath = format!("{root}/{f}");
-            if let Ok(bytes) = vfs.read(&vpath) {
-                let out = Path::new(cache_dir).join("engine_loop.ogg");
-                if std::fs::write(&out, &bytes).is_ok() {
-                    return Some(out.to_string_lossy().into_owned());
-                }
+        for f in files.iter().filter(|f| f.ends_with(".ogg")) {
+            let vp = format!("{root}/{f}");
+            let sc = score_engine_ogg(&vp);
+            if sc > best.as_ref().map_or(-50, |(bs, _)| *bs) {
+                best = Some((sc, vp));
             }
         }
         dirs.sort();
-        for d in dirs.iter().take(6) {
+        for d in dirs.iter().take(10) {
             let sub = format!("{root}/{d}");
-            let (mut sfiles, _) = vfs.list(&sub);
+            let (mut sfiles, mut sdirs) = vfs.list(&sub);
             sfiles.sort();
-            if let Some(f) = sfiles
-                .iter()
-                .find(|f| f.ends_with(".ogg") && (f.contains("idle") || f.contains("engine")))
-                .or_else(|| sfiles.iter().find(|f| f.ends_with(".ogg")))
-            {
-                let vpath = format!("{sub}/{f}");
-                if let Ok(bytes) = vfs.read(&vpath) {
-                    let out = Path::new(cache_dir).join("engine_loop.ogg");
-                    if std::fs::write(&out, &bytes).is_ok() {
-                        return Some(out.to_string_lossy().into_owned());
+            for f in sfiles.iter().filter(|f| f.ends_with(".ogg")) {
+                let vp = format!("{sub}/{f}");
+                let sc = score_engine_ogg(&vp);
+                if sc > best.as_ref().map_or(-50, |(bs, _)| *bs) {
+                    best = Some((sc, vp));
+                }
+            }
+            sdirs.sort();
+            for sd in sdirs.iter().take(6) {
+                let sub2 = format!("{sub}/{sd}");
+                let (mut s2files, _) = vfs.list(&sub2);
+                s2files.sort();
+                for f in s2files.iter().filter(|f| f.ends_with(".ogg")) {
+                    let vp = format!("{sub2}/{f}");
+                    let sc = score_engine_ogg(&vp);
+                    if sc > best.as_ref().map_or(-50, |(bs, _)| *bs) {
+                        best = Some((sc, vp));
                     }
                 }
             }
         }
+        if best.as_ref().is_some_and(|(sc, _)| *sc >= 60) {
+            break;
+        }
     }
-    None
+    let (_, vpath) = best?;
+    let bytes = vfs.read(&vpath).ok()?;
+    let out = Path::new(cache_dir).join("engine_loop.ogg");
+    std::fs::write(&out, &bytes).ok()?;
+    Some((out.to_string_lossy().into_owned(), vpath))
 }

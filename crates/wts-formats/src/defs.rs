@@ -30,7 +30,9 @@ pub fn definitions(vfs: &Vfs, dir: &str, stem: &str) -> BTreeMap<String, Unit> {
     let (files, _) = vfs.list(dir);
     let mut out = BTreeMap::new();
     for f in files {
-        let ok = f.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".sii"));
+        let ok = f.strip_prefix(stem).is_some_and(|rest| {
+            (rest.starts_with('.') || rest.starts_with('_')) && rest.ends_with(".sii")
+        });
         if ok {
             for u in units(vfs, &format!("{dir}/{f}")) {
                 out.insert(u.short_name().to_string(), u);

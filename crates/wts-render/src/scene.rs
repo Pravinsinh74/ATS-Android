@@ -208,6 +208,33 @@ pub fn material_info(vfs: &Vfs, path: &str) -> MaterialInfo {
         return ground_pair_info(material_info(vfs, a), &material_info(vfs, b));
     }
     let (file, hex) = path.rsplit_once('#').map_or((path, None), |(p, h)| (p, Some(h)));
+    // Intercept SCS's red NOTFOUND error material AND synthetic desert/cloud ground tags
+    // BEFORE calling Mat::load so base.scs's red error texture never paints terrain blood-red.
+    if file == wts_formats::material::NOTFOUND
+        || file.starts_with("__DESERT_GROUND__")
+        || file.starts_with("__CLOUD_")
+    {
+        let lin = |v: u32| ((v & 0xff) as f32 / 255.0).powf(2.2);
+        let tint = hex
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .map_or([0.48, 0.39, 0.27], |c| [lin(c >> 16), lin(c >> 8), lin(c)]);
+        return MaterialInfo {
+            flags: 0,
+            tint,
+            texture: None,
+            hidden: false,
+            kind: FX_DIF,
+            layers: [None, None],
+            nmap: None,
+            nmap_uv: 0,
+            height: None,
+            height_k: 0.0,
+            add_ambient: 0.0,
+            specular: [0.0; 3],
+            shininess: 1.0,
+            k: [0; 3],
+        };
+    }
     match Mat::load(vfs, file) {
         Ok(m) => material_info_of(&m, hex),
         Err(e) => {

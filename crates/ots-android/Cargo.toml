@@ -19,3 +19,4 @@ wts-jobs = { workspace = true }
 wts-cook = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
+flate2 = { workspace = true }

@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/ats_menu_fallback_bg">
+
+    <!-- Live 3D ATS Desktop Garage / Showroom + active truck showcase (Vulkan) -->
+    <SurfaceView
+        android:id="@+id/menuSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Real ATS 1440x900 desktop composition root (populated from parsed .sii coords in MainMenuActivity) -->
+    <FrameLayout
+        android:id="@+id/desktopUiRoot"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Unified ATS 1.32 full-screen modal frame (Options / Jobs / World Map / Trucks / Popups) -->
+    <FrameLayout
+        android:id="@+id/drawerOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#B80C0E11"
+        android:clickable="true"
+        android:focusable="true"
+        android:padding="20dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/ats_panel_bg"
+            android:orientation="vertical">
+
+            <!-- Flat dark SCS header bar -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:background="#E61B1F24"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp">
+
+                <TextView
+                    android:id="@+id/drawerTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:letterSpacing="0.08"
+                    android:text="OPTIONS"
+                    android:textColor="#F0F2F5"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnDrawerClose"
+                    android:layout_width="76dp"
+                    android:layout_height="30dp"
+                    android:background="@drawable/ats_btn_glass"
+                    android:fontFamily="sans-serif-medium"
+                    android:padding="0dp"
+                    android:text="BACK"
+                    android:textColor="#E6E9EE"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="#40FFFFFF" />
+
+            <ScrollView
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:fillViewport="true">
+
+                <LinearLayout
+                    android:id="@+id/drawerBody"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="14dp" />
+            </ScrollView>
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- Authentic SCS -> ATS boot splash (tap anywhere to skip) -->
+    <FrameLayout
+        android:id="@+id/splashOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#0C0E11"
+        android:clickable="true"
+        android:focusable="true">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/splashLogoImg"
+                android:layout_width="340dp"
+                android:layout_height="168dp"
+                android:scaleType="fitCenter"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/splashLogoText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
+                android:letterSpacing="0.16"
+                android:text="SCS SOFTWARE"
+                android:textColor="#F0F2F5"
+                android:textSize="28sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/splashSubText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:fontFamily="sans-serif"
+                android:letterSpacing="0.12"
+                android:text="AMERICAN TRUCK SIMULATOR"
+                android:textColor="#E5A01D"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="24dp"
+            android:fontFamily="sans-serif"
+            android:text="Tap to skip"
+            android:textColor="#73C8CDD6"
+            android:textSize="10sp" />
+    </FrameLayout>
+
+</FrameLayout>
