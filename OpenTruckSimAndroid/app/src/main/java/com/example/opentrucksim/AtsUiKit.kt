@@ -358,7 +358,7 @@ object AtsUiKit {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
-                        background = rowBg(ctx, false)
+                        setBackgroundResource(R.drawable.ats_row_bg)
                         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                             bottomMargin = dp(ctx, 4)
                         }
@@ -387,7 +387,7 @@ object AtsUiKit {
                             textSize = 10f
                             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                             setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
-                            background = btnBg(ctx, false)
+                            setBackgroundResource(R.drawable.ats_btn_glass)
                             setOnClickListener { onAutoFindGameDir() }
                         })
                     }
@@ -398,7 +398,7 @@ object AtsUiKit {
                             textSize = 10f
                             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                             setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
-                            background = btnBg(ctx, true)
+                            setBackgroundResource(R.drawable.ats_btn_amber)
                             layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                                 leftMargin = dp(ctx, 6)
                             }
