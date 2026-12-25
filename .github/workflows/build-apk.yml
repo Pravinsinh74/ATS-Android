@@ -41,16 +41,24 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
 
-      - name: Build arm64-v8a release native library into jniLibs
+      - name: Build arm64-v8a release Rust staticlib
         run: |
-          mkdir -p OpenTruckSimAndroid/app/src/main/jniLibs/arm64-v8a
-          cargo ndk -t arm64-v8a -o OpenTruckSimAndroid/app/src/main/jniLibs build -p ots-android --release
-          ls -la OpenTruckSimAndroid/app/src/main/jniLibs/arm64-v8a/
+          cargo ndk -t arm64-v8a build -p ots-android --release
+          STATICLIB="${{ github.workspace }}/target/aarch64-linux-android/release/libots_android.a"
+          test -f "$STATICLIB"
+          ls -lh "$STATICLIB"
+          echo "OTS_STATICLIB=${STATICLIB}" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.7"
+          cache-provider: basic
 
       - name: Build debug APK with Gradle
         working-directory: OpenTruckSimAndroid
         run: |
-          ./gradlew assembleDebug -x lint -x lintDebug -x lintVitalRelease --no-daemon
+          gradle assembleDebug -x lint -x lintDebug -x lintVitalRelease --no-daemon
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
