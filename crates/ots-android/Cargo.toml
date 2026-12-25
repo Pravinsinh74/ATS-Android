@@ -1,0 +1,21 @@
+[package]
+name = "ots-android"
+description = "Android ARM64 C-ABI bridge for Open Truck Sim core crates (wts-render, wts-formats, wts-drive, wts-world)"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "ots_android"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ash = { workspace = true }
+wts-render = { workspace = true }
+wts-formats = { workspace = true }
+wts-world = { workspace = true }
+wts-stream = { workspace = true }
+wts-jobs = { workspace = true }
+wts-cook = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true }

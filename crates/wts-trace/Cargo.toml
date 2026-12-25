@@ -1,0 +1,13 @@
+[package]
+name = "wts-trace"
+description = "Tracy zones plus an in-process per-frame zone recorder, so frame-time numbers can be reported without the Tracy GUI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["tracy"]
+tracy = []
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tracy-client = { workspace = true, features = ["enable", "ondemand", "only-localhost"] }

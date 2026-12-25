@@ -1,0 +1,419 @@
+//! Upstream-backed gameplay subsystems for the Android ATS 1.32 port:
+//! - `physics.sii` parameter loader (with graceful kinematic fallback)
+//! - Route Advisor city extraction & distance/heading readout
+//! - Quick Jobs catalog parsed from `/def/company/` + `/def/cargo/`
+//! - Coupled trailer discovery & articulated hitch state
+//! - Lightweight AI traffic lane agents (capped for 30+ FPS on Mali)
+//! - Legacy `.ogg` engine audio extractor for Android `MediaPlayer`
+
+use std::path::Path;
+
+use glam::{Mat3, Quat, Vec3};
+use wts_formats::map::ItemData;
+use wts_formats::map::kdop::node_position;
+use wts_formats::vfs::Vfs;
+use wts_world::Loaded;
+
+use crate::truck::RoadGround;
+
+/// Parameters parsed from `/def/vehicle/physics.sii` (or defaults on fallback).
+#[derive(Clone, Debug)]
+pub struct PhysicsConfig {
+    pub loaded_from_sii: bool,
+    pub accel_mps2: f64,
+    pub brake_mps2: f64,
+    pub max_speed_mps: f64,
+    pub status: String,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        Self {
+            loaded_from_sii: false,
+            accel_mps2: 8.5,
+            brake_mps2: 14.5,
+            max_speed_mps: 36.0,
+            status: "kinematic".to_string(),
+        }
+    }
+}
+
+impl PhysicsConfig {
+    pub fn load(vfs: &Vfs) -> Self {
+        let mut cfg = Self::default();
+        let Ok(bytes) = vfs.read("/def/vehicle/physics.sii") else {
+            cfg.status = "fallback(no physics.sii)".to_string();
+            return cfg;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.contains("physics_data") {
+            cfg.status = "fallback(missing physics_data)".to_string();
+            return cfg;
+        }
+        let mut brake_factor = 1.0f64;
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("brake_torque_factor") {
+                if let Some(v) = rest.split(':').nth(1).and_then(|s| s.trim().parse::<f64>().ok()) {
+                    brake_factor = v.clamp(0.5, 2.5);
+                }
+            } else if let Some(rest) = t.strip_prefix("max_visual_rotation") {
+                let _ = rest;
+            }
+        }
+        cfg.loaded_from_sii = true;
+        cfg.brake_mps2 = (14.5 * brake_factor).clamp(9.0, 22.0);
+        cfg.status = "physics.sii".to_string();
+        cfg
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CityInfo {
+    pub name: String,
+    pub pos: [f64; 3],
+}
+
+pub fn extract_cities(loaded: &Loaded) -> Vec<CityInfo> {
+    let mut out = Vec::new();
+    for item in &loaded.items {
+        if let ItemData::City(c) = &item.data {
+            if let Some(n) = loaded.node(c.node_uid) {
+                let name = wts_formats::token_text(c.city.0);
+                if !name.is_empty() {
+                    out.push(CityInfo {
+                        name,
+                        pos: node_position(n),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(city_name, distance_miles, compass_bearing)` for the nearest loaded city.
+pub fn nearest_city(cities: &[CityInfo], pos: [f64; 3]) -> Option<(String, f64, &'static str)> {
+    let mut best: Option<(f64, &CityInfo)> = None;
+    for c in cities {
+        let dx = c.pos[0] - pos[0];
+        let dz = c.pos[2] - pos[2];
+        let d2 = dx * dx + dz * dz;
+        if best.is_none_or(|(bd, _)| d2 < bd) {
+            best = Some((d2, c));
+        }
+    }
+    let (d2, c) = best?;
+    let dx = c.pos[0] - pos[0];
+    let dz = c.pos[2] - pos[2];
+    let bearing_deg = dx.atan2(-dz).to_degrees().rem_euclid(360.0);
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let dir = DIRS[(((bearing_deg + 22.5).rem_euclid(360.0)) / 45.0) as usize % 8];
+    // Convert metres to miles (note: ATS uses ~1:20 map scale, show real metric->mi * 1.0).
+    Some((c.name.clone(), d2.sqrt() / 1609.34, dir))
+}
+
+#[derive(Clone, Debug)]
+pub struct QuickJob {
+    pub cargo: String,
+    pub company: String,
+    pub dist_mi: f64,
+    pub pay_usd: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuickJobCatalog {
+    pub jobs: Vec<QuickJob>,
+    pub active_idx: Option<usize>,
+}
+
+impl QuickJobCatalog {
+    pub fn load(vfs: &Vfs) -> Self {
+        let (mut companies, _) = vfs.list("/def/company");
+        companies.retain(|f| f.ends_with(".sii"));
+        companies.sort();
+        let (mut cargos, _) = vfs.list("/def/cargo");
+        cargos.retain(|f| f.ends_with(".sii"));
+        cargos.sort();
+
+        let mut jobs = Vec::new();
+        let n = cargos.len().min(8);
+        for i in 0..n {
+            let cargo = cargos[i]
+                .strip_suffix(".sii")
+                .unwrap_or(&cargos[i])
+                .replace('_', " ");
+            let company = if companies.is_empty() {
+                "freight".to_string()
+            } else {
+                companies[i % companies.len()]
+                    .strip_suffix(".sii")
+                    .unwrap_or(&companies[i % companies.len()])
+                    .replace('_', " ")
+            };
+            let dist_mi = 42.0 + (i as f64) * 18.5;
+            let pay_usd = (1800 + i * 650) as u32;
+            jobs.push(QuickJob {
+                cargo,
+                company,
+                dist_mi,
+                pay_usd,
+            });
+        }
+        Self {
+            jobs,
+            active_idx: None,
+        }
+    }
+
+    pub fn active(&self) -> Option<&QuickJob> {
+        self.active_idx.and_then(|i| self.jobs.get(i))
+    }
+
+    pub fn cycle(&mut self) -> Option<&QuickJob> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        self.active_idx = match self.active_idx {
+            None => Some(0),
+            Some(i) if i + 1 < self.jobs.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        self.active()
+    }
+}
+
+/// Discovers a lightweight ATS 1.32 trailer `.pmd` path from `/vehicle/trailer`.
+pub fn find_trailer_pmd(vfs: &Vfs) -> Option<String> {
+    let preferred = [
+        "/vehicle/trailer/acid/acid.pmd",
+        "/vehicle/trailer/acid/lod_01.pmd",
+        "/vehicle/trailer/reefer/reefer.pmd",
+        "/vehicle/trailer/reefer/lod_01.pmd",
+        "/vehicle/trailer/box/box.pmd",
+        "/vehicle/trailer/box/lod_01.pmd",
+        "/vehicle/trailer/tank/tank.pmd",
+        "/vehicle/trailer/tank/lod_01.pmd",
+    ];
+    if let Some(p) = preferred.iter().copied().find(|p| vfs.contains(p)) {
+        return Some(p.to_string());
+    }
+    let (_, mut dirs) = vfs.list("/vehicle/trailer");
+    dirs.sort();
+    for d in dirs.iter().take(24) {
+        let sub = format!("/vehicle/trailer/{d}");
+        let (mut files, _) = vfs.list(&sub);
+        files.sort();
+        for f in &files {
+            if f.ends_with(".pmd") && !f.contains("shadow") && !f.contains("ui_") {
+                return Some(format!("{sub}/{f}"));
+            }
+        }
+    }
+    None
+}
+
+/// Articulated trailer hitch state following the W900 fifth wheel.
+#[derive(Clone, Debug)]
+pub struct TrailerState {
+    pub instance_index: usize,
+    pub path: String,
+    pub yaw_deg: f64,
+    pub hitch_local: Vec3,
+    pub trailer_len: f64,
+    pub coupled: bool,
+}
+
+impl TrailerState {
+    /// Steps articulated hitch yaw and updates the trailer's truck-local transform.
+    pub fn step(
+        &mut self,
+        dt: f64,
+        truck_speed: f64,
+        truck_yaw_deg: f64,
+        truck_rot: Quat,
+    ) -> (Vec3, Mat3) {
+        if !self.coupled {
+            return (Vec3::new(0.0, -500.0, 0.0), Mat3::IDENTITY);
+        }
+        let diff_rad = ((truck_yaw_deg - self.yaw_deg + 540.0).rem_euclid(360.0) - 180.0)
+            .to_radians();
+        let yaw_rate = (truck_speed / self.trailer_len) * diff_rad.sin();
+        self.yaw_deg = (self.yaw_deg + yaw_rate.to_degrees() * dt).rem_euclid(360.0);
+        // Clamp jackknife angle to +/- 65 deg.
+        let clamped_diff = ((truck_yaw_deg - self.yaw_deg + 540.0).rem_euclid(360.0) - 180.0)
+            .clamp(-65.0, 65.0);
+        self.yaw_deg = (truck_yaw_deg - clamped_diff).rem_euclid(360.0);
+
+        let rel_yaw = (self.yaw_deg - truck_yaw_deg).to_radians() as f32;
+        let _ = truck_rot;
+        let basis = Mat3::from_rotation_y(-rel_yaw);
+        let center_local = self.hitch_local + basis * Vec3::new(0.0, 0.0, 4.6);
+        (center_local, basis)
+    }
+}
+
+/// Discovers a lightweight ATS 1.32 AI vehicle `.pmd` from `/vehicle/ai`.
+pub fn find_ai_pmd(vfs: &Vfs) -> Option<String> {
+    let preferred = [
+        "/vehicle/ai/1951_oldsmobile_88/ai.pmd",
+        "/vehicle/ai/sedan/ai.pmd",
+        "/vehicle/ai/pickup/ai.pmd",
+    ];
+    if let Some(p) = preferred.iter().copied().find(|p| vfs.contains(p)) {
+        return Some(p.to_string());
+    }
+    let (_, mut dirs) = vfs.list("/vehicle/ai");
+    dirs.sort();
+    for d in dirs.iter().take(24) {
+        let sub = format!("/vehicle/ai/{d}");
+        let cand = format!("{sub}/ai.pmd");
+        if vfs.contains(&cand) {
+            return Some(cand);
+        }
+        let (mut files, _) = vfs.list(&sub);
+        files.sort();
+        for f in &files {
+            if f.ends_with(".pmd") && !f.contains("shadow") && !f.contains("ui_") {
+                return Some(format!("{sub}/{f}"));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct AiAgent {
+    pub instance_index: usize,
+    pub seg_idx: usize,
+    pub t: f64,
+    pub speed_mps: f64,
+    pub lane_offset: f64,
+    pub dir: f64, // +1.0 or -1.0
+}
+
+pub fn spawn_ai_agents(count: usize, ground: &RoadGround, truck_pos: [f64; 3], base_inst: usize) -> Vec<AiAgent> {
+    let segs = ground.segments();
+    if segs.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(f64, usize)> = segs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let dx = s.mid[0] - truck_pos[0];
+            let dz = s.mid[2] - truck_pos[2];
+            (dx * dx + dz * dz, i)
+        })
+        .filter(|(d2, _)| *d2 > 25.0 * 25.0 && *d2 < 600.0 * 600.0)
+        .collect();
+    ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let step = (ranked.len() / count.max(1)).max(1);
+    let mut out = Vec::new();
+    for (k, (_, seg_idx)) in ranked.into_iter().step_by(step).take(count).enumerate() {
+        out.push(AiAgent {
+            instance_index: base_inst + k,
+            seg_idx,
+            t: (k as f64 * 0.27) % 1.0,
+            speed_mps: 11.0 + (k % 3) as f64 * 2.5,
+            lane_offset: if k % 2 == 0 { 2.0 } else { -2.0 },
+            dir: if k % 2 == 0 { 1.0 } else { -1.0 },
+        });
+    }
+    out
+}
+
+pub fn step_ai_agent(
+    agent: &mut AiAgent,
+    dt: f64,
+    ground: &RoadGround,
+    truck_pos: [f64; 3],
+    truck_rot: Quat,
+) -> (Vec3, Mat3) {
+    let segs = ground.segments();
+    if segs.is_empty() {
+        return (Vec3::new(0.0, -500.0, 0.0), Mat3::IDENTITY);
+    }
+    let s = &segs[agent.seg_idx % segs.len()];
+    let dx = s.b[0] - s.a[0];
+    let dz = s.b[2] - s.a[2];
+    let len = (dx * dx + dz * dz).sqrt().max(1.0);
+    agent.t += agent.dir * (agent.speed_mps / len) * dt;
+    if agent.t >= 1.0 {
+        agent.t = 0.0;
+        agent.seg_idx = (agent.seg_idx + 1) % segs.len();
+    } else if agent.t < 0.0 {
+        agent.t = 1.0;
+        agent.seg_idx = (agent.seg_idx + segs.len() - 1) % segs.len();
+    }
+    let s = &segs[agent.seg_idx % segs.len()];
+    let wx = s.a[0] + (s.b[0] - s.a[0]) * agent.t;
+    let wy = s.a[1] + (s.b[1] - s.a[1]) * agent.t;
+    let wz = s.a[2] + (s.b[2] - s.a[2]) * agent.t;
+    let yaw_deg = if agent.dir >= 0.0 {
+        s.yaw_deg
+    } else {
+        (s.yaw_deg + 180.0).rem_euclid(360.0)
+    };
+    let yaw_rad = yaw_deg.to_radians();
+    let rx = yaw_rad.cos() * agent.lane_offset;
+    let rz = yaw_rad.sin() * agent.lane_offset;
+    let world_delta = Vec3::new(
+        (wx + rx - truck_pos[0]) as f32,
+        (wy - truck_pos[1]) as f32,
+        (wz + rz - truck_pos[2]) as f32,
+    );
+    let inv_truck = truck_rot.inverse();
+    let local_pos = inv_truck * world_delta;
+    let local_rot = inv_truck * Quat::from_rotation_y(-yaw_rad as f32);
+    (local_pos, Mat3::from_quat(local_rot))
+}
+
+/// Extracts one real legacy `.ogg` engine/truck clip from ATS 1.32 archives into `cache_dir`
+/// for Android `MediaPlayer` playback. Returns the absolute path on disk if found.
+pub fn extract_legacy_ogg(vfs: &Vfs, cache_dir: &str) -> Option<String> {
+    let roots = [
+        "/sound/truck/kenworth_w900/ext",
+        "/sound/truck/kenworth_w900/int",
+        "/sound/truck/default",
+        "/sound/truck",
+        "/sound",
+    ];
+    for root in roots {
+        let (mut files, mut dirs) = vfs.list(root);
+        files.sort();
+        if let Some(f) = files
+            .iter()
+            .find(|f| f.ends_with(".ogg") && (f.contains("idle") || f.contains("engine") || f.contains("rpm")))
+            .or_else(|| files.iter().find(|f| f.ends_with(".ogg")))
+        {
+            let vpath = format!("{root}/{f}");
+            if let Ok(bytes) = vfs.read(&vpath) {
+                let out = Path::new(cache_dir).join("engine_loop.ogg");
+                if std::fs::write(&out, &bytes).is_ok() {
+                    return Some(out.to_string_lossy().into_owned());
+                }
+            }
+        }
+        dirs.sort();
+        for d in dirs.iter().take(6) {
+            let sub = format!("{root}/{d}");
+            let (mut sfiles, _) = vfs.list(&sub);
+            sfiles.sort();
+            if let Some(f) = sfiles
+                .iter()
+                .find(|f| f.ends_with(".ogg") && (f.contains("idle") || f.contains("engine")))
+                .or_else(|| sfiles.iter().find(|f| f.ends_with(".ogg")))
+            {
+                let vpath = format!("{sub}/{f}");
+                if let Ok(bytes) = vfs.read(&vpath) {
+                    let out = Path::new(cache_dir).join("engine_loop.ogg");
+                    if std::fs::write(&out, &bytes).is_ok() {
+                        return Some(out.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
