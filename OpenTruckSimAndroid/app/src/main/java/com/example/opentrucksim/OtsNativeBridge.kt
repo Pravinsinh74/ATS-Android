@@ -3,8 +3,28 @@ package com.example.opentrucksim
 import android.view.Surface
 
 class OtsNativeBridge {
-    init {
-        System.loadLibrary("ots_android_jni")
+    @Volatile
+    var isLoaded: Boolean = false
+        private set
+
+    @Volatile
+    var loadError: String? = null
+        private set
+
+    fun ensureLoaded(): Boolean {
+        if (isLoaded) return true
+        return synchronized(this) {
+            if (isLoaded) return@synchronized true
+            try {
+                System.loadLibrary("ots_android_jni")
+                isLoaded = true
+                loadError = null
+                true
+            } catch (t: Throwable) {
+                loadError = "${t.javaClass.name}: ${t.message ?: "unknown error"}\n${t.stackTraceToString()}"
+                false
+            }
+        }
     }
 
     external fun nativeProbeVulkan(surface: Surface?): String

@@ -85,9 +85,91 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
 
+        val hasGameDir = prefs.gameDir.trim().isNotEmpty()
+        menuSurface.visibility = if (hasGameDir) View.VISIBLE else View.GONE
         applyCachedUiArt()
+
+        if (!hasGameDir) {
+            // Fresh install: skip splash/Vulkan and immediately show visible ATS folder setup UI.
+            splashSkipped = true
+            splashShown = true
+            splashOverlay.visibility = View.GONE
+            showFirstRunSetupDialog()
+            return
+        }
+
+        if (!bridge.ensureLoaded()) {
+            splashSkipped = true
+            splashShown = true
+            splashOverlay.visibility = View.GONE
+            showFatalErrorDialog(
+                "Native Library Load Failed",
+                bridge.loadError ?: "Failed to load libots_android_jni.so"
+            )
+            return
+        }
+
         extractRealAtsAssets()
         runSplashSequence()
+    }
+
+    private fun showFatalErrorDialog(title: String, details: String) {
+        if (isFinishing || isDestroyed) return
+        val body = details.take(4000)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(body)
+            .setCancelable(false)
+            .setPositiveButton("Copy") { _, _ ->
+                val clip = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clip.setPrimaryClip(android.content.ClipData.newPlainText("OTS Error", body))
+                Toast.makeText(this, "Error copied to clipboard", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Setup / Diagnostics") { _, _ ->
+                startActivity(Intent(this, MainActivity::class.java))
+            }
+            .setNegativeButton("Dismiss", null)
+            .show()
+    }
+
+    private fun showFirstRunSetupDialog() {
+        if (isFinishing || isDestroyed) return
+        val needAllFiles = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+            !android.os.Environment.isExternalStorageManager()
+        val msg = buildString {
+            append("No American Truck Simulator (.scs) folder is selected yet.\n\n")
+            if (needAllFiles) {
+                append("On Android 11+, grant \"All files access\" (Special app access), then choose the folder containing base.scs.")
+            } else {
+                append("Tap \"Choose ATS Folder\" to select the folder containing base.scs.")
+            }
+        }
+        val b = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("ATS First-Time Setup")
+            .setMessage(msg)
+            .setCancelable(true)
+            .setPositiveButton("Choose ATS Folder") { _, _ ->
+                startActivity(Intent(this, MainActivity::class.java))
+            }
+        if (needAllFiles) {
+            b.setNeutralButton("Grant Storage Access") { _, _ ->
+                try {
+                    val intent = Intent(
+                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        android.net.Uri.parse("package:$packageName")
+                    )
+                    startActivity(intent)
+                } catch (_: Throwable) {
+                    try {
+                        startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    } catch (_: Throwable) {
+                        startActivity(Intent(this, MainActivity::class.java))
+                    }
+                }
+            }
+        }
+        b.setNegativeButton("Stay on Menu", null)
+        b.show()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {}
@@ -105,6 +187,15 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun startMenuShowcase(holder: SurfaceHolder) {
         val dir = prefs.gameDir.trim()
         if (dir.isEmpty() || showcaseRunning || surfaceWidth <= 0 || surfaceHeight <= 0) return
+        if (!bridge.ensureLoaded()) {
+            uiHandler.post {
+                showFatalErrorDialog(
+                    "Native Library Load Failed",
+                    bridge.loadError ?: "Failed to load libots_android_jni.so"
+                )
+            }
+            return
+        }
         showcaseRunning = true
         val w = surfaceWidth
         val h = surfaceHeight
@@ -128,9 +219,15 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         break
                     }
                 }
+            } catch (t: Throwable) {
+                val err = "${t.javaClass.name}: ${t.message}\n${t.stackTraceToString()}"
+                uiHandler.post { showFatalErrorDialog("Menu Renderer Error", err) }
             } finally {
                 if (handle != 0L) {
-                    bridge.nativeMenuStop(handle)
+                    try {
+                        bridge.nativeMenuStop(handle)
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }.apply {
@@ -155,7 +252,9 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         refreshHeader()
-        if (menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
+        val hasGameDir = prefs.gameDir.trim().isNotEmpty()
+        menuSurface.visibility = if (hasGameDir) View.VISIBLE else View.GONE
+        if (hasGameDir && menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
             startMenuShowcase(menuSurface.holder)
         }
         if (!prefs.audioMuted && menuMusic == null && File(uiDir, "menu_music.ogg").exists()) {
@@ -171,14 +270,19 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun extractRealAtsAssets() {
         val dir = prefs.gameDir.trim()
-        if (dir.isEmpty()) return
+        if (dir.isEmpty() || !bridge.ensureLoaded()) return
         worker.execute {
-            bridge.nativeExtractUiAssets(dir, uiDir.absolutePath)
-            runOnUiThread {
-                applyCachedUiArt()
-                if (!prefs.audioMuted && menuMusic == null) {
-                    startMenuMusic()
+            try {
+                bridge.nativeExtractUiAssets(dir, uiDir.absolutePath)
+                runOnUiThread {
+                    applyCachedUiArt()
+                    if (!prefs.audioMuted && menuMusic == null) {
+                        startMenuMusic()
+                    }
                 }
+            } catch (t: Throwable) {
+                val err = "${t.javaClass.name}: ${t.message}\n${t.stackTraceToString()}"
+                uiHandler.post { showFatalErrorDialog("UI Asset Extraction Error", err) }
             }
         }
     }
