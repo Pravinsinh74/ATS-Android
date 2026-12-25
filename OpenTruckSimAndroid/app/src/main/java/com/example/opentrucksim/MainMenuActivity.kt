@@ -44,6 +44,7 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private var menuMusic: MediaPlayer? = null
     private var splashSkipped = false
+    private var waitingForStoragePerm = false
     @Volatile private var showcaseRunning = false
     private var showcaseThread: Thread? = null
     private var surfaceWidth = 0
@@ -132,16 +133,175 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             .show()
     }
 
+    private fun hasStorageAccess(): Boolean {
+        return android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
+            android.os.Environment.isExternalStorageManager()
+    }
+
+    private fun autoFindAtsBaseScsDir(): File? {
+        val root = File("/storage/emulated/0")
+        if (!root.exists() || !root.canRead()) return null
+        val priorityNames = listOf(
+            "ATS", "ats", "American Truck Simulator", "Download", "Downloads",
+            "Documents", "Games", "OTS", "ETS2"
+        )
+        // Quick direct check on common folders first.
+        for (name in priorityNames) {
+            val d = File(root, name)
+            if (d.isDirectory && File(d, "base.scs").isFile) return d
+        }
+        // Depth-limited BFS (max 3 levels deep) across /storage/emulated/0.
+        val queue = ArrayDeque<Pair<File, Int>>()
+        queue.add(root to 0)
+        val skip = setOf("Android", "DCIM", "Pictures", "Movies", "Music", "Alarms", "Ringtones", "Notifications")
+        while (queue.isNotEmpty()) {
+            val (dir, depth) = queue.removeFirst()
+            if (File(dir, "base.scs").isFile) return dir
+            if (depth >= 3) continue
+            val children = try {
+                dir.listFiles { f -> f.isDirectory && !f.name.startsWith(".") && f.name !in skip }
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            for (child in children) {
+                queue.add(child to (depth + 1))
+            }
+        }
+        return null
+    }
+
+    private fun applyGameDirAndReload(dirPath: String) {
+        val clean = dirPath.trim()
+        if (clean.isEmpty()) return
+        prefs.gameDir = clean
+        Toast.makeText(this, "ATS folder saved: $clean", Toast.LENGTH_SHORT).show()
+        refreshHeader()
+        drawerOverlay.visibility = View.GONE
+        menuSurface.visibility = View.VISIBLE
+        if (bridge.ensureLoaded()) {
+            extractRealAtsAssets()
+            if (menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
+                stopMenuShowcase()
+                startMenuShowcase(menuSurface.holder)
+            }
+        } else {
+            showFatalErrorDialog(
+                "Native Library Load Failed",
+                bridge.loadError ?: "Failed to load libots_android_jni.so"
+            )
+        }
+    }
+
+    private fun showInAppFolderBrowser(startDir: File = File("/storage/emulated/0")) {
+        if (isFinishing || isDestroyed) return
+        var currentDir = if (startDir.exists() && startDir.isDirectory) startDir else File("/storage/emulated/0")
+
+        val rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (14 * resources.displayMetrics.density).roundToInt()
+            setPadding(p, p / 2, p, p / 2)
+        }
+
+        val pathEdit = android.widget.EditText(this).apply {
+            setText(currentDir.absolutePath)
+            hint = "/storage/emulated/0/..."
+            isSingleLine = true
+            textSize = 12f
+        }
+        rootLayout.addView(pathEdit)
+
+        val statusTv = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.rgb(220, 175, 65))
+            val p = (4 * resources.displayMetrics.density).roundToInt()
+            setPadding(0, p, 0, p)
+        }
+        rootLayout.addView(statusTv)
+
+        val listView = android.widget.ListView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (220 * resources.displayMetrics.density).roundToInt()
+            )
+        }
+        rootLayout.addView(listView)
+
+        val entries = mutableListOf<File>()
+        val labels = mutableListOf<String>()
+        val adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+        listView.adapter = adapter
+
+        fun refreshDir(dir: File) {
+            currentDir = dir
+            pathEdit.setText(dir.absolutePath)
+            val hasBase = File(dir, "base.scs").isFile
+            statusTv.text = if (hasBase) {
+                "Found base.scs in this folder!"
+            } else {
+                "Select a folder containing base.scs"
+            }
+            entries.clear()
+            labels.clear()
+            val parent = dir.parentFile
+            if (parent != null && parent.canRead()) {
+                entries.add(parent)
+                labels.add("..  (Parent Folder)")
+            }
+            val subdirs = try {
+                dir.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
+                    ?.sortedBy { it.name.lowercase(Locale.US) }
+                    .orEmpty()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            for (d in subdirs) {
+                entries.add(d)
+                val mark = if (File(d, "base.scs").isFile) "  [base.scs]" else ""
+                labels.add("${d.name}/$mark")
+            }
+            adapter.notifyDataSetChanged()
+        }
+
+        listView.setOnItemClickListener { _, _, pos, _ ->
+            if (pos in entries.indices) {
+                refreshDir(entries[pos])
+            }
+        }
+        refreshDir(currentDir)
+
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Select ATS Folder (base.scs)")
+            .setView(rootLayout)
+            .setPositiveButton("Use This Folder") { _, _ ->
+                val chosen = pathEdit.text.toString().trim()
+                if (chosen.isNotEmpty() && File(chosen).isDirectory) {
+                    applyGameDirAndReload(chosen)
+                } else {
+                    Toast.makeText(this, "Folder does not exist: $chosen", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNeutralButton("Auto-Find") { _, _ ->
+                val found = autoFindAtsBaseScsDir()
+                if (found != null) {
+                    applyGameDirAndReload(found.absolutePath)
+                } else {
+                    Toast.makeText(this, "base.scs not found in shared storage", Toast.LENGTH_LONG).show()
+                    showInAppFolderBrowser(currentDir)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showFirstRunSetupDialog() {
         if (isFinishing || isDestroyed) return
-        val needAllFiles = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
-            !android.os.Environment.isExternalStorageManager()
+        val needAllFiles = !hasStorageAccess()
         val msg = buildString {
             append("No American Truck Simulator (.scs) folder is selected yet.\n\n")
             if (needAllFiles) {
-                append("On Android 11+, grant \"All files access\" (Special app access), then choose the folder containing base.scs.")
+                append("On Android 11+, grant \"All files access\" (Special app access), then the app will auto-find base.scs.")
             } else {
-                append("Tap \"Choose ATS Folder\" to select the folder containing base.scs.")
+                append("Tap \"Choose ATS Folder\" to browse or paste the folder containing base.scs.")
             }
         }
         val b = androidx.appcompat.app.AlertDialog.Builder(this)
@@ -149,10 +309,11 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             .setMessage(msg)
             .setCancelable(true)
             .setPositiveButton("Choose ATS Folder") { _, _ ->
-                startActivity(Intent(this, MainActivity::class.java))
+                showInAppFolderBrowser()
             }
         if (needAllFiles) {
             b.setNeutralButton("Grant Storage Access") { _, _ ->
+                waitingForStoragePerm = true
                 try {
                     val intent = Intent(
                         android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -163,7 +324,8 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     try {
                         startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
                     } catch (_: Throwable) {
-                        startActivity(Intent(this, MainActivity::class.java))
+                        waitingForStoragePerm = false
+                        showInAppFolderBrowser()
                     }
                 }
             }
@@ -252,6 +414,17 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         refreshHeader()
+        if (prefs.gameDir.trim().isEmpty() && waitingForStoragePerm && hasStorageAccess()) {
+            waitingForStoragePerm = false
+            val found = autoFindAtsBaseScsDir()
+            if (found != null) {
+                applyGameDirAndReload(found.absolutePath)
+                return
+            } else {
+                Toast.makeText(this, "Storage granted! Browse or paste your ATS folder.", Toast.LENGTH_LONG).show()
+                showInAppFolderBrowser()
+            }
+        }
         val hasGameDir = prefs.gameDir.trim().isNotEmpty()
         menuSurface.visibility = if (hasGameDir) View.VISIBLE else View.GONE
         if (hasGameDir && menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
@@ -916,6 +1089,20 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             onAudioChanged = {
                 if (prefs.audioMuted) stopMenuMusic() else startMenuMusic()
                 menuMusic?.setVolume(0.35f * prefs.engineVolume, 0.35f * prefs.engineVolume)
+            },
+            onChangeGameDir = {
+                val start = prefs.gameDir.trim().takeIf { it.isNotEmpty() }?.let { File(it) }
+                    ?: File("/storage/emulated/0")
+                showInAppFolderBrowser(start)
+            },
+            onAutoFindGameDir = {
+                val found = autoFindAtsBaseScsDir()
+                if (found != null) {
+                    applyGameDirAndReload(found.absolutePath)
+                } else {
+                    Toast.makeText(this, "base.scs not found; browse or paste path manually", Toast.LENGTH_LONG).show()
+                    showInAppFolderBrowser()
+                }
             },
         )
     }

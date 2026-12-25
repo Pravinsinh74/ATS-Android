@@ -41,20 +41,24 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@registerForActivityResult
         try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        } catch (_: SecurityException) {
-            // Some OEM document providers do not support persistable permissions.
-        }
-        val resolved = resolveTreeUriToPath(uri)
-        if (resolved != null) {
-            pathInput.setText(resolved)
-            prefs.edit().putString(KEY_GAME_DIR, resolved).apply()
-            runGameDirScan()
-        } else {
-            gameStatus.text = getString(R.string.folder_unresolved, uri.toString())
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Throwable) {
+                // Some OEM document providers do not support persistable permissions.
+            }
+            val resolved = resolveTreeUriToPath(uri)
+            if (resolved != null) {
+                pathInput.setText(resolved)
+                prefs.edit().putString(KEY_GAME_DIR, resolved).apply()
+                runGameDirScan()
+            } else {
+                gameStatus.text = getString(R.string.folder_unresolved, uri.toString())
+            }
+        } catch (t: Throwable) {
+            gameStatus.text = "Folder picker error: ${t.javaClass.simpleName}: ${t.message}"
         }
     }
 
@@ -89,7 +93,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         findViewById<Button>(R.id.btnLaunchWorld).setOnClickListener { launchWorld() }
         findViewById<Button>(R.id.btnGrantStorage).setOnClickListener { openStorageSettings() }
 
-        runBcSelfTest()
+        if (bridge.ensureLoaded()) {
+            runBcSelfTest()
+        } else {
+            bcStatus.text = "Native load failed: ${bridge.loadError?.lineSequence()?.firstOrNull() ?: "unknown"}"
+        }
     }
 
     private fun copyInspectorReport() {
@@ -115,7 +123,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun launchFolderPicker() {
-        folderPicker.launch(null)
+        try {
+            folderPicker.launch(null)
+        } catch (t: Throwable) {
+            gameStatus.text = "System folder picker unavailable: ${t.javaClass.simpleName}. Paste the folder path above and tap Scan."
+            Toast.makeText(this, "System picker unavailable; enter path manually", Toast.LENGTH_LONG).show()
+        }
     }
 
     /**

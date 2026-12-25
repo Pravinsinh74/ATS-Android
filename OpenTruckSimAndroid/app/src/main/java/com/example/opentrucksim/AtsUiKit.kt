@@ -165,6 +165,8 @@ object AtsUiKit {
         onCopyReport: (() -> Unit)? = null,
         onOpenDiagnostics: (() -> Unit)? = null,
         onAudioChanged: (() -> Unit)? = null,
+        onChangeGameDir: (() -> Unit)? = null,
+        onAutoFindGameDir: (() -> Unit)? = null,
     ) {
         val tabs = listOf("GRAPHICS", "AUDIO", "CONTROLS", "GAMEPLAY", "DIAGNOSTICS")
         var activeTab = 0
@@ -352,7 +354,58 @@ object AtsUiKit {
                     contentArea.addView(makeScsRow(ctx, "Active Truck", "Displayed in 3D Desktop Showcase and driving view", prefs.selectedTruck.replace('_', ' ').uppercase()))
                 }
                 4 -> { // DIAGNOSTICS
-                    contentArea.addView(makeScsRow(ctx, "Game Archive Directory", prefs.gameDir.ifBlank { "Not configured" }))
+                    val dirRow = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                        background = rowBg(ctx, false)
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                            bottomMargin = dp(ctx, 4)
+                        }
+                    }
+                    val dirInfo = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    }
+                    dirInfo.addView(TextView(ctx).apply {
+                        text = "Game Archive Directory"
+                        setTextColor(Color.rgb(235, 238, 242))
+                        textSize = 12f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    })
+                    dirInfo.addView(TextView(ctx).apply {
+                        text = prefs.gameDir.ifBlank { "Not configured" }
+                        setTextColor(Color.rgb(175, 182, 192))
+                        textSize = 10f
+                        maxLines = 2
+                    })
+                    dirRow.addView(dirInfo)
+                    if (onAutoFindGameDir != null) {
+                        dirRow.addView(TextView(ctx).apply {
+                            text = "AUTO-FIND"
+                            setTextColor(Color.rgb(230, 170, 50))
+                            textSize = 10f
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                            background = btnBg(ctx, false)
+                            setOnClickListener { onAutoFindGameDir() }
+                        })
+                    }
+                    if (onChangeGameDir != null) {
+                        dirRow.addView(TextView(ctx).apply {
+                            text = "CHANGE"
+                            setTextColor(Color.rgb(245, 247, 250))
+                            textSize = 10f
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                            background = btnBg(ctx, true)
+                            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                                leftMargin = dp(ctx, 6)
+                            }
+                            setOnClickListener { onChangeGameDir() }
+                        })
+                    }
+                    contentArea.addView(dirRow)
                     contentArea.addView(makeScsRow(ctx, "Active Profile Balance", "ATS 1.32 compatible save", "\$${prefs.balanceUsd}"))
                     if (onCopyReport != null) {
                         contentArea.addView(makeScsRow(ctx, "Copy Report", "Copy hardware & ATS 1.32 format inspection summary to clipboard", "COPY") {
