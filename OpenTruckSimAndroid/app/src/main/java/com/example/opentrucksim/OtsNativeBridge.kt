@@ -44,6 +44,8 @@ class OtsNativeBridge {
     external fun nativeDiscoverTrucks(gameDir: String): String
     external fun nativeExtractUiAssets(gameDir: String, outDir: String): String
     external fun nativeLoadMenuBgRgba(gameDir: String): ByteArray?
+    external fun nativeLoadWorldMapRgba(gameDir: String): ByteArray?
+    external fun nativeMissingTexturePaths(): String
     external fun nativeExportUiFixture(path: String, fallbackDir: String): String
     external fun nativeListCities(gameDir: String): String
     external fun nativeListJobs(gameDir: String): String
@@ -83,7 +85,16 @@ class OtsNativeBridge {
     )
     external fun nativeWorldResize(handle: Long, width: Int, height: Int)
     external fun nativeWorldStop(handle: Long)
-    external fun nativeMenuStart(gameDir: String, cacheDir: String, truckId: String, surface: Surface?, width: Int, height: Int): Long
+    external fun nativeMenuStart(
+        gameDir: String,
+        cacheDir: String,
+        truckId: String,
+        paintFinish: String,
+        surface: Surface?,
+        width: Int,
+        height: Int,
+        outMsg: Array<String>
+    ): Long
     external fun nativeMenuSetCamera(handle: Long, yawDeg: Float, pitchDeg: Float, dist: Float)
     external fun nativeMenuStep(handle: Long, dt: Float): Int
     external fun nativeMenuStop(handle: Long)

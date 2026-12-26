@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 extern "C" {
@@ -18,6 +19,8 @@ void* ots_world_start_ex(const char* game_dir, const char* cache_dir, const char
 int ots_discover_trucks(const char* game_dir, char* out_buf, size_t out_len);
 int ots_extract_ui_assets(const char* game_dir, const char* out_dir, char* out_buf, size_t out_len);
 unsigned char* ots_load_menu_bg_rgba(const char* game_dir, unsigned int* out_w, unsigned int* out_h, size_t* out_len, char* out_path, size_t out_path_len);
+unsigned char* ots_load_world_map_rgba(const char* game_dir, unsigned int* out_w, unsigned int* out_h, float* out_center_x, float* out_center_z, float* out_half_size, size_t* out_len);
+int ots_missing_texture_paths(char* out_buf, size_t out_len);
 void ots_free_bytes(unsigned char* ptr, size_t len);
 int ots_export_ui_fixture(const char* game_dir, const char* fallback_dir, char* out_buf, size_t out_len);
 int ots_list_cities(const char* game_dir, char* out_buf, size_t out_len);
@@ -34,7 +37,7 @@ int ots_world_teleport_city(void* handle, const char* city_name, char* out_buf, 
 void ots_world_apply_settings(void* handle, float fov_deg, float steer_sens, unsigned int sector_limit, unsigned int ai_count);
 void ots_world_resize(void* handle, unsigned int width, unsigned int height);
 void ots_world_stop(void* handle);
-void* ots_menu_start(const char* game_dir, const char* cache_dir, const char* truck_id, void* window, unsigned int width, unsigned int height);
+void* ots_menu_start(const char* game_dir, const char* cache_dir, const char* truck_id, const char* paint_finish, void* window, unsigned int width, unsigned int height, char* out_buf, size_t out_len);
 void ots_menu_set_camera(void* handle, float yaw_deg, float pitch_deg, float dist);
 int ots_menu_step(void* handle, float dt);
 void ots_menu_stop(void* handle);
@@ -207,18 +210,29 @@ Java_com_example_opentrucksim_OtsNativeBridge_nativeWorldStop(
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_example_opentrucksim_OtsNativeBridge_nativeMenuStart(
-    JNIEnv* env, jobject /*thiz*/, jstring jgame, jstring jcache, jstring jtruck,
-    jobject surface, jint width, jint height) {
+    JNIEnv* env, jobject /*thiz*/, jstring jgame, jstring jcache, jstring jtruck, jstring jpaint,
+    jobject surface, jint width, jint height, jobjectArray outMsg) {
     const char* g = jgame ? env->GetStringUTFChars(jgame, nullptr) : nullptr;
     const char* c = jcache ? env->GetStringUTFChars(jcache, nullptr) : nullptr;
     const char* t = jtruck ? env->GetStringUTFChars(jtruck, nullptr) : nullptr;
+    const char* paint = jpaint ? env->GetStringUTFChars(jpaint, nullptr) : nullptr;
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    char buf[2048] = {0};
     void* handle = ots_menu_start(
-        g, c, t, window, static_cast<unsigned int>(width), static_cast<unsigned int>(height));
+        g, c, t, paint, window, static_cast<unsigned int>(width), static_cast<unsigned int>(height),
+        buf, sizeof(buf));
     if (window) ANativeWindow_release(window);
     if (g) env->ReleaseStringUTFChars(jgame, g);
     if (c) env->ReleaseStringUTFChars(jcache, c);
     if (t) env->ReleaseStringUTFChars(jtruck, t);
+    if (paint) env->ReleaseStringUTFChars(jpaint, paint);
+    if (outMsg && env->GetArrayLength(outMsg) > 0) {
+        jstring msg = env->NewStringUTF(buf);
+        if (msg) {
+            env->SetObjectArrayElement(outMsg, 0, msg);
+            env->DeleteLocalRef(msg);
+        }
+    }
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(handle));
 }
 
@@ -323,6 +337,56 @@ Java_com_example_opentrucksim_OtsNativeBridge_nativeLoadMenuBgRgba(
     }
     ots_free_bytes(rgba, len);
     return arr;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_example_opentrucksim_OtsNativeBridge_nativeLoadWorldMapRgba(
+    JNIEnv* env, jobject /*thiz*/, jstring jgame) {
+    const char* game = jgame ? env->GetStringUTFChars(jgame, nullptr) : nullptr;
+    unsigned int width = 0, height = 0;
+    float centerX = 0.0f, centerZ = 0.0f, halfSize = 0.0f;
+    size_t len = 0;
+    unsigned char* rgba = ots_load_world_map_rgba(
+        game, &width, &height, &centerX, &centerZ, &halfSize, &len);
+    if (game) env->ReleaseStringUTFChars(jgame, game);
+    if (!rgba || width == 0 || height == 0 ||
+        len != static_cast<size_t>(width) * static_cast<size_t>(height) * 4u ||
+        len > static_cast<size_t>(INT32_MAX - 20)) {
+        if (rgba) ots_free_bytes(rgba, len);
+        return nullptr;
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(20 + len));
+    if (arr) {
+        auto write_u32 = [&](jsize offset, uint32_t value) {
+            jbyte bytes[4] = {
+                static_cast<jbyte>(value & 0xFFu),
+                static_cast<jbyte>((value >> 8) & 0xFFu),
+                static_cast<jbyte>((value >> 16) & 0xFFu),
+                static_cast<jbyte>((value >> 24) & 0xFFu),
+            };
+            env->SetByteArrayRegion(arr, offset, 4, bytes);
+        };
+        uint32_t centerXBits = 0, centerZBits = 0, halfSizeBits = 0;
+        std::memcpy(&centerXBits, &centerX, sizeof(centerXBits));
+        std::memcpy(&centerZBits, &centerZ, sizeof(centerZBits));
+        std::memcpy(&halfSizeBits, &halfSize, sizeof(halfSizeBits));
+        write_u32(0, width);
+        write_u32(4, height);
+        write_u32(8, centerXBits);
+        write_u32(12, centerZBits);
+        write_u32(16, halfSizeBits);
+        env->SetByteArrayRegion(arr, 20, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(rgba));
+    }
+    ots_free_bytes(rgba, len);
+    return arr;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_opentrucksim_OtsNativeBridge_nativeMissingTexturePaths(
+    JNIEnv* env, jobject /*thiz*/) {
+    char buf[4096] = {0};
+    ots_missing_texture_paths(buf, sizeof(buf));
+    return env->NewStringUTF(buf);
 }
 
 extern "C" JNIEXPORT jstring JNICALL

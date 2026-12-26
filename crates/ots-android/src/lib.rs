@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use ash::vk;
 use wts_formats::texture::Format;
@@ -19,6 +20,17 @@ pub mod ui_assets;
 pub mod ui_sii;
 pub mod menu_showcase;
 pub mod world_systems;
+
+static LAST_MISSING_TEXTURE_PATHS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn remember_missing_texture_paths(paths: Vec<String>) {
+    if let Ok(mut last) = LAST_MISSING_TEXTURE_PATHS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        *last = paths;
+    }
+}
 
 fn dir_has_scs(dir: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -1524,6 +1536,145 @@ impl wts_stream::SectorLoader for AndroidStreamLoader {
     }
 }
 
+fn sector_files_exist(vfs: &Vfs, map_name: &str, sector: &wts_world::map::SectorName) -> bool {
+    vfs.contains(&format!("map/{map_name}/{}.base", sector.stem))
+        && vfs.contains(&format!("map/{map_name}/{}.aux", sector.stem))
+}
+
+fn streamable_sector_ids(
+    vfs: &Vfs,
+    map_name: &str,
+    sectors: &[wts_world::map::SectorName],
+) -> Vec<wts_stream::SectorId> {
+    sectors
+        .iter()
+        .filter(|sector| sector_files_exist(vfs, map_name, sector))
+        .map(|sector| wts_stream::SectorId::new(sector.x, sector.z))
+        .collect()
+}
+
+fn merge_loaded_sectors(target: &mut wts_world::Loaded, source: wts_world::Loaded) {
+    target.items.extend(source.items);
+    target.nodes.extend(source.nodes);
+    target.data.extend(source.data);
+    target.sectors += source.sectors;
+}
+
+fn load_map_sector_subset<'a>(
+    vfs: &Vfs,
+    jobs: &wts_jobs::Jobs,
+    map_name: &str,
+    requested: &[&'a wts_world::map::SectorName],
+) -> Result<(wts_world::Loaded, Vec<&'a wts_world::map::SectorName>, Vec<String>), String> {
+    let existing: Vec<&wts_world::map::SectorName> = requested
+        .iter()
+        .copied()
+        .filter(|sector| sector_files_exist(vfs, map_name, sector))
+        .collect();
+    if existing.is_empty() {
+        return Err("no requested sector has both .base and .aux files".to_string());
+    }
+    match wts_world::map::load(vfs, jobs, map_name, &existing) {
+        Ok(loaded) => return Ok((loaded, existing, Vec::new())),
+        Err(batch_error) => {
+            let mut valid = Vec::new();
+            let mut failures = vec![format!("batch load: {batch_error:#}")];
+            for sector in &existing {
+                match wts_world::map::load(vfs, jobs, map_name, &[*sector]) {
+                    Ok(_) => valid.push(*sector),
+                    Err(error) => failures.push(format!("{}: {error:#}", sector.stem)),
+                }
+            }
+            if valid.is_empty() {
+                return Err(failures.join("; "));
+            }
+            match wts_world::map::load(vfs, jobs, map_name, &valid) {
+                Ok(loaded) => Ok((loaded, valid, failures)),
+                Err(combined_error) => {
+                    failures.push(format!("valid-sector merge: {combined_error:#}"));
+                    let mut loaded = wts_world::Loaded::default();
+                    let mut merged = Vec::new();
+                    for sector in valid {
+                        match wts_world::map::load(vfs, jobs, map_name, &[sector]) {
+                            Ok(part) => {
+                                merge_loaded_sectors(&mut loaded, part);
+                                merged.push(sector);
+                            }
+                            Err(error) => failures.push(format!("{}: {error:#}", sector.stem)),
+                        }
+                    }
+                    if merged.is_empty() {
+                        Err(failures.join("; "))
+                    } else {
+                        Ok((loaded, merged, failures))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unresolved_texture_paths(
+    vfs: &Vfs,
+    cache: &wts_cook::Cache,
+    materials: &[String],
+) -> Vec<String> {
+    let mut unique = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    let mut remember = |path: &str| {
+        let lower = path.to_ascii_lowercase();
+        if (lower.ends_with(".mat") || lower.ends_with(".tobj") || lower.ends_with(".dds"))
+            && unique.insert(lower)
+            && paths.len() < 20
+        {
+            paths.push(path.to_string());
+        }
+    };
+    for material in materials {
+        let path = material.split('#').next().unwrap_or(material);
+        if path.starts_with("__") {
+            continue;
+        }
+        if path.to_ascii_lowercase().ends_with(".mat") && !vfs.contains(path) {
+            remember(path);
+            continue;
+        }
+        let info = wts_render::scene::material_info(vfs, material);
+        for tobj in [
+            info.texture.as_deref(),
+            info.layers[0].as_deref(),
+            info.layers[1].as_deref(),
+            info.nmap.as_deref(),
+            info.height.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let tobj = if tobj.starts_with('/') {
+                tobj.to_string()
+            } else {
+                format!("/{tobj}")
+            };
+            if !vfs.contains(&tobj) {
+                remember(&tobj);
+                continue;
+            }
+            if let Ok(bytes) = vfs.read(&tobj) {
+                if let Ok((dds, _)) = wts_formats::texture::loose_tobj(&bytes) {
+                    if !vfs.contains(&dds) {
+                        remember(&dds);
+                        continue;
+                    }
+                }
+            }
+            if cache.texture(vfs, &tobj).is_none() {
+                remember(&tobj);
+            }
+        }
+    }
+    paths
+}
+
 /// Live Vulkan 1.3 world viewer session. Field order matters: `presenter` MUST drop before `renderer`.
 struct WorldSession {
     #[cfg(target_os = "android")]
@@ -1551,6 +1702,12 @@ struct WorldSession {
     active_sectors: Vec<wts_stream::SectorId>,
     last_stream_pos: [f64; 3],
     stream_swaps: usize,
+    last_stream_status: String,
+    last_stream_attempt: Option<(
+        wts_stream::SectorId,
+        Vec<wts_stream::SectorId>,
+        Vec<wts_stream::SectorId>,
+    )>,
     physics: world_systems::PhysicsConfig,
     cities: Vec<world_systems::CityInfo>,
     jobs_catalog: world_systems::QuickJobCatalog,
@@ -1985,6 +2142,7 @@ fn start_world_inner(
         center[0] + preload_half,
         center[2] + preload_half,
     ]);
+    chosen_sectors.retain(|sector| sector_files_exist(&vfs, map_name, sector));
 
     // If MBD start misses all sectors, scan evenly across the map for a richly populated sector.
     if chosen_sectors.is_empty() {
@@ -1993,6 +2151,9 @@ fn start_world_inner(
         let mut best: Option<(usize, usize)> = None;
         for idx in (0..total).step_by(step) {
             let s = &index.sectors[idx];
+            if !sector_files_exist(&vfs, map_name, s) {
+                continue;
+            }
             let p = format!("map/{map_name}/{}.base", s.stem);
             if let Ok(b) = vfs.read(&p) {
                 if let Ok(sec) = Sector::parse(&b) {
@@ -2006,7 +2167,9 @@ fn start_world_inner(
                 }
             }
         }
-        let pick_idx = best.map_or(0, |(i, _)| i);
+        let Some((pick_idx, _)) = best else {
+            return Err(format!("No readable {map_name} sector has both .base and .aux files"));
+        };
         let picked = &index.sectors[pick_idx];
         center = [
             (f64::from(picked.x) + 0.5) * SECTOR_SIZE,
@@ -2014,6 +2177,9 @@ fn start_world_inner(
             (f64::from(picked.z) + 0.5) * SECTOR_SIZE,
         ];
         chosen_sectors = vec![picked];
+    }
+    if chosen_sectors.is_empty() {
+        return Err(format!("No readable {map_name} sectors in the MBD start neighborhood"));
     }
     chosen_sectors.truncate(sector_limit);
 
@@ -2053,8 +2219,15 @@ fn start_world_inner(
     let mut cache = Cache::new(Path::new(cache_dir)).map_err(|e| format!("Cache::new: {e:#}"))?;
     cache.texture_max = gfx.texture_max;
     let defs = WorldDefs::load(&vfs);
-    let mut loaded = wts_world::map::load(&vfs, &jobs, map_name, &chosen_sectors)
-        .map_err(|e| format!("sector load ({sec_stem}): {e:#}"))?;
+    let (mut loaded, actual_start_sectors, start_failures) =
+        load_map_sector_subset(&vfs, &jobs, map_name, &chosen_sectors)
+            .map_err(|e| format!("sector load ({sec_stem}): {e}"))?;
+    chosen_sectors = actual_start_sectors;
+    let mut initial_stream_status = if start_failures.is_empty() {
+        "initial sectors ready".to_string()
+    } else {
+        format!("initial sector fallback: {}", start_failures.join("; "))
+    };
 
     if let Some(np) = pick_spawn_node(&loaded) {
         center = [np[0], np[1] + 16.0, np[2]];
@@ -2064,11 +2237,21 @@ fn start_world_inner(
             .sectors
             .iter()
             .filter(|sn| (sn.x - cid.x).abs() <= 1 && (sn.z - cid.z).abs() <= 1)
+            .filter(|sn| sector_files_exist(&vfs, map_name, sn))
             .collect();
         if !near.is_empty() {
-            if let Ok(more) = wts_world::map::load(&vfs, &jobs, map_name, &near) {
-                loaded = more;
-                chosen_sectors = near;
+            match load_map_sector_subset(&vfs, &jobs, map_name, &near) {
+                Ok((more, actual, failures)) => {
+                    loaded = more;
+                    chosen_sectors = actual;
+                    if !failures.is_empty() {
+                        initial_stream_status =
+                            format!("initial neighbor fallback: {}", failures.join("; "));
+                    }
+                }
+                Err(error) => {
+                    initial_stream_status = format!("initial neighbor load failed: {error}");
+                }
             }
         }
     }
@@ -2245,35 +2428,19 @@ fn start_world_inner(
     renderer.set_scene(&flat).map_err(|e| format!("set_scene: {e:#}"))?;
     let info = renderer.scene_info();
 
+    let missing_texture_paths = unresolved_texture_paths(&vfs, &cache, &scene.materials);
+    remember_missing_texture_paths(missing_texture_paths.clone());
     let mut miss_note = String::new();
     if info.missing_textures > 0 {
-        let mut misses: Vec<String> = Vec::new();
-        for mat_path in &scene.materials {
-            if misses.len() >= 6 {
-                break;
-            }
-            let mi = wts_render::scene::material_info(&vfs, mat_path);
-            if mi.hidden {
-                misses.push(format!("{mat_path}(hidden)"));
-                continue;
-            }
-            match mi.texture.as_deref() {
-                None => misses.push(format!("{mat_path}(no-tex)")),
-                Some(tex_path) => {
-                    if !vfs.contains(tex_path) {
-                        misses.push(tex_path.to_string());
-                    } else if cache.texture(&vfs, tex_path).is_none() {
-                        misses.push(format!("{tex_path}(decode)"));
-                    }
-                }
-            }
-        }
-        if !misses.is_empty() {
-            let short: Vec<String> = misses
+        if !missing_texture_paths.is_empty() {
+            let short: Vec<String> = missing_texture_paths
                 .iter()
+                .take(6)
                 .map(|m| m.rsplit('/').next().unwrap_or(m).to_string())
                 .collect();
             miss_note = format!("\nmiss={}", short.join(", "));
+        } else {
+            miss_note = format!("\nmiss_paths=unresolved; count={}", info.missing_textures);
         }
     }
 
@@ -2495,7 +2662,7 @@ fn start_world_inner(
         .map(|p| format!(" ogg={p}"))
         .unwrap_or_default();
     let diag = format!(
-        "{sec_stem} {truck_note} cab={cab_tag} dash={} gps={} skirt={skirt_y:.1}{ogg_note} pm={mode_name} {climate_note} exp={exp:.2} {px_note} {gfx_features_note} {world_items_note}{miss_note}",
+        "{sec_stem} {truck_note} cab={cab_tag} dash={} gps={} skirt={skirt_y:.1}{ogg_note} pm={mode_name} {climate_note} exp={exp:.2} {px_note} {gfx_features_note} {world_items_note}{miss_note} stream={initial_stream_status}",
         cab_screens.dash_slot_info,
         cab_screens.gps_slot_info
     );
@@ -2512,11 +2679,7 @@ fn start_world_inner(
         sp[1],
         sp[2]
     );
-    let stream_ids: Vec<wts_stream::SectorId> = index
-        .sectors
-        .iter()
-        .map(|s| wts_stream::SectorId::new(s.x, s.z))
-        .collect();
+    let stream_ids = streamable_sector_ids(&vfs, map_name, &index.sectors);
     let stream_index = wts_stream::SectorIndex::from_ids(stream_ids);
     let stream_cfg = wts_stream::StreamConfig {
         load_radius: wts_stream::SECTOR_SIZE * 1.45,
@@ -2579,6 +2742,8 @@ fn start_world_inner(
             active_sectors,
             last_stream_pos: focus_pos,
             stream_swaps: 0,
+            last_stream_status: initial_stream_status,
+            last_stream_attempt: None,
             physics,
             cities,
             jobs_catalog,
@@ -2698,6 +2863,72 @@ pub unsafe extern "C" fn ots_load_menu_bg_rgba(
         return std::ptr::null_mut();
     }
     ptr
+}
+
+/// Decodes the four official world-map tiles into a 2x2 RGBA atlas with data-file bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ots_load_world_map_rgba(
+    game_dir: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_center_x: *mut f32,
+    out_center_z: *mut f32,
+    out_half_size: *mut f32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if game_dir.is_null() {
+            return;
+        }
+        let Ok(game) = unsafe { CStr::from_ptr(game_dir) }.to_str() else {
+            return;
+        };
+        let Ok(map) = ui_assets::load_world_map_rgba(game) else {
+            return;
+        };
+        let mut boxed = map.rgba.into_boxed_slice();
+        let len = boxed.len();
+        ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        unsafe {
+            if !out_w.is_null() { *out_w = map.width; }
+            if !out_h.is_null() { *out_h = map.height; }
+            if !out_center_x.is_null() { *out_center_x = map.center_x; }
+            if !out_center_z.is_null() { *out_center_z = map.center_z; }
+            if !out_half_size.is_null() { *out_half_size = map.half_size; }
+            if !out_len.is_null() { *out_len = len; }
+        }
+    }));
+    if res.is_err() {
+        return std::ptr::null_mut();
+    }
+    ptr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_missing_texture_paths(out_buf: *mut c_char, out_len: usize) -> i32 {
+    ffi_guard(out_buf, out_len, || {
+        let Some(paths) = LAST_MISSING_TEXTURE_PATHS.get() else {
+            write_out(out_buf, out_len, "No unresolved material paths recorded.");
+            return 0;
+        };
+        match paths.lock() {
+            Ok(paths) => {
+                let output = if paths.is_empty() {
+                    "No unresolved material paths recorded.".to_string()
+                } else {
+                    paths.join("\n")
+                };
+                write_out(out_buf, out_len, &output);
+                paths.len() as i32
+            }
+            Err(_) => {
+                write_out(out_buf, out_len, "ERROR|missing-texture diagnostics unavailable");
+                -1
+            }
+        }
+    })
 }
 
 /// Frees a byte slice previously returned by `ots_load_menu_bg_rgba`.
@@ -3683,14 +3914,15 @@ pub extern "C" fn ots_world_step(
         };
         let warn_note = if offroad_warn { " | OFF-ROAD" } else { "" };
         let msg = format!(
-            "{mph_note}GPU {:.1}ms cpu={cpu_ms:.1}ms pres={pres_ms:.1}ms{sk_note} | {sec_note}\ndraws {} | tris {} | tex {} ({} miss) | cab={cab_tag} AI={} {trl_note} | {vis_note}\nNAV {nav_city} | JOB {job_note} | phys={}{warn_note}",
+            "{mph_note}GPU {:.1}ms cpu={cpu_ms:.1}ms pres={pres_ms:.1}ms{sk_note} | {sec_note}\ndraws {} | tris {} | tex {} ({} miss) | cab={cab_tag} AI={} {trl_note} | {vis_note}\nNAV {nav_city} | JOB {job_note} | phys={}{warn_note}\nSTREAM {}",
             times.total_ms,
             s.draws,
             s.tris,
             s.textures,
             s.missing_tex,
             s.ai_agents.len(),
-            s.physics.status
+            s.physics.status,
+            s.last_stream_status
         );
         write_out(out_buf, out_len, &msg);
         0
@@ -3712,13 +3944,24 @@ impl WorldSession {
             for ox in -1..=1 {
                 let nx = cur_id.x + ox;
                 let nz = cur_id.z + oz;
-                if self.map_index.sectors.iter().any(|sn| sn.x == nx && sn.z == nz) {
+                if self.map_index.sectors.iter().any(|sn| {
+                    sn.x == nx
+                        && sn.z == nz
+                        && sector_files_exist(&self.vfs, &self.map_name, sn)
+                }) {
                     desired.push(wts_stream::SectorId::new(nx, nz));
                 }
             }
         }
         desired.sort_unstable();
         if moved_sq < (250.0 * 250.0) && cur_id == prev_id && desired == self.active_sectors {
+            return;
+        }
+        if !desired.contains(&cur_id) {
+            self.last_stream_status = format!(
+                "center sector s{:+05}{:+05} has no mounted .base/.aux pair",
+                cur_id.x, cur_id.z
+            );
             return;
         }
         self.last_stream_pos = focus;
@@ -3738,24 +3981,67 @@ impl WorldSession {
             .filter(|id| available.contains(id))
             .collect();
         ready.sort_unstable();
-        if ready.is_empty() || ready.len() < desired.len() || ready == self.active_sectors {
+        if !ready.contains(&cur_id) {
+            self.last_stream_status = format!(
+                "waiting for center sector s{:+05}{:+05}",
+                cur_id.x, cur_id.z
+            );
             return;
         }
+        if ready == self.active_sectors {
+            let waiting = desired.len().saturating_sub(ready.len());
+            self.last_stream_status = if waiting == 0 {
+                format!("active {} sectors", ready.len())
+            } else {
+                format!("active {} sectors; waiting for {waiting} existing sectors", ready.len())
+            };
+            return;
+        }
+        let attempt = (cur_id, desired.clone(), ready.clone());
+        if self.last_stream_attempt.as_ref() == Some(&attempt) {
+            return;
+        }
+        self.last_stream_attempt = Some(attempt);
 
         let selected: Vec<&wts_world::map::SectorName> = self
             .map_index
             .sectors
             .iter()
-            .filter(|sn| ready.contains(&wts_stream::SectorId::new(sn.x, sn.z)))
+            .filter(|sn| {
+                ready.contains(&wts_stream::SectorId::new(sn.x, sn.z))
+                    && sector_files_exist(&self.vfs, &self.map_name, sn)
+            })
             .collect();
         if selected.is_empty() {
+            self.last_stream_status = "stream swap skipped: ready sectors have no map files".to_string();
             return;
         }
 
-        let Ok(loaded) = wts_world::map::load(&self.vfs, &self.jobs, &self.map_name, &selected)
-        else {
+        let (loaded, loaded_sectors, failures) =
+            match load_map_sector_subset(&self.vfs, &self.jobs, &self.map_name, &selected) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.last_stream_status = format!("stream map load failed: {error}");
+                    return;
+                }
+            };
+        let mut active: Vec<wts_stream::SectorId> = loaded_sectors
+            .iter()
+            .map(|sector| wts_stream::SectorId::new(sector.x, sector.z))
+            .collect();
+        active.sort_unstable();
+        if !active.contains(&cur_id) {
+            self.last_stream_status = format!(
+                "stream swap skipped: center sector s{:+05}{:+05} failed to load ({})",
+                cur_id.x,
+                cur_id.z,
+                failures.join("; ")
+            );
             return;
-        };
+        }
+        if active == self.active_sectors {
+            return;
+        }
         let area = wts_world::Area {
             center: [focus[0], focus[1] + 16.0, focus[2]],
             radius: self.render_radius,
@@ -3775,17 +4061,24 @@ impl WorldSession {
         // Must clear dynamic.chunk before set_scene() calls clear(), otherwise add_dynamic() fails
         // silently and the truck/trailer/AI vanish after sector reloads.
         self.renderer.remove_dynamic();
-        if self.renderer.set_scene(&flat).is_err() {
+        if let Err(error) = self.renderer.set_scene(&flat) {
+            self.last_stream_status = format!("stream set_scene failed: {error:#}");
             return;
         }
         self.cab_screens.reset_uploads();
 
         self.ground = truck::RoadGround::from_loaded_with_vfs(&loaded, &self.vfs, &self.defs);
         self.cities = world_systems::extract_cities(&loaded);
+        remember_missing_texture_paths(unresolved_texture_paths(
+            &self.vfs,
+            &self.cache,
+            &scene.materials,
+        ));
         let coupled = self.trailer.as_ref().is_some_and(|tr| tr.coupled);
+        let mut warnings = failures;
         // `Renderer::set_scene` calls `clear()`, so re-attach truck + glass + interior + swheel + trailer + AI fleet cleanly.
         if let Some(ref mut t) = self.truck {
-            if let Some(fleet) = truck::assemble_fleet_chunk_for_truck(
+            match truck::assemble_fleet_chunk_for_truck(
                 &self.vfs,
                 &self.cache,
                 &self.ground,
@@ -3795,32 +4088,38 @@ impl WorldSession {
                 self.ai_count,
                 &self.truck_id,
             ) {
-                if self.renderer.add_dynamic(fleet.truck.chunk).is_ok() {
-                    let _ = self.renderer.flush_uploads();
-                    self.renderer
-                        .set_dynamic_pose(t.pos, t.rotation_quat().to_array());
-                    t.cab_eye_local = fleet.cab_eye_local;
-                    t.wheels = fleet.truck.wheel_instances;
-                    t.wheel_radius = fleet.truck.wheel_radius;
-                    self.trailer = fleet.trailer;
-                    self.ai_agents = fleet.ai_agents;
-                    self.glass_inst = fleet.glass_inst;
-                    self.cab_interior_inst = fleet.cab_interior_inst;
-                    self.cab_interior_offset = fleet.cab_interior_offset;
-                    self.cab_diag = fleet.cab_diag;
-                    self.cab_tag = fleet.cab_tag;
-                    self.swheel_inst = fleet.swheel_inst;
-                    self.swheel_local = fleet.swheel_local;
-                    self.swheel_path = fleet.swheel_path;
-                    self.swheel_flat_xz = fleet.swheel_flat_xz;
-                    self.cab_screens.has_dash = fleet.has_dash_screen;
-                    self.cab_screens.has_gps = fleet.has_gps_screen;
-                    self.cab_screens.dash_orient = fleet.dash_orient;
-                    self.cab_screens.gps_orient = fleet.gps_orient;
-                    self.cab_screens.dash_slot_info = fleet.dash_slot_info;
-                    self.cab_screens.gps_slot_info = fleet.gps_slot_info;
-                    self.cab_screens.reset_uploads();
-                }
+                Some(fleet) => match self.renderer.add_dynamic(fleet.truck.chunk) {
+                    Ok(_) => {
+                        if let Err(error) = self.renderer.flush_uploads() {
+                            warnings.push(format!("truck texture upload failed: {error:#}"));
+                        }
+                        self.renderer
+                            .set_dynamic_pose(t.pos, t.rotation_quat().to_array());
+                        t.cab_eye_local = fleet.cab_eye_local;
+                        t.wheels = fleet.truck.wheel_instances;
+                        t.wheel_radius = fleet.truck.wheel_radius;
+                        self.trailer = fleet.trailer;
+                        self.ai_agents = fleet.ai_agents;
+                        self.glass_inst = fleet.glass_inst;
+                        self.cab_interior_inst = fleet.cab_interior_inst;
+                        self.cab_interior_offset = fleet.cab_interior_offset;
+                        self.cab_diag = fleet.cab_diag;
+                        self.cab_tag = fleet.cab_tag;
+                        self.swheel_inst = fleet.swheel_inst;
+                        self.swheel_local = fleet.swheel_local;
+                        self.swheel_path = fleet.swheel_path;
+                        self.swheel_flat_xz = fleet.swheel_flat_xz;
+                        self.cab_screens.has_dash = fleet.has_dash_screen;
+                        self.cab_screens.has_gps = fleet.has_gps_screen;
+                        self.cab_screens.dash_orient = fleet.dash_orient;
+                        self.cab_screens.gps_orient = fleet.gps_orient;
+                        self.cab_screens.dash_slot_info = fleet.dash_slot_info;
+                        self.cab_screens.gps_slot_info = fleet.gps_slot_info;
+                        self.cab_screens.reset_uploads();
+                    }
+                    Err(error) => warnings.push(format!("truck reattach failed: {error:#}")),
+                },
+                None => warnings.push(format!("truck {} could not be reassembled", self.truck_id)),
             }
         }
         let info = self.renderer.scene_info();
@@ -3829,8 +4128,17 @@ impl WorldSession {
         self.textures = info.textures;
         self.missing_tex = info.missing_textures;
         self.sectors = loaded.sectors;
-        self.active_sectors = ready;
+        self.active_sectors = active;
         self.stream_swaps += 1;
+        self.last_stream_status = if warnings.is_empty() {
+            format!("swapped {} sectors", self.active_sectors.len())
+        } else {
+            format!(
+                "swapped {} sectors with warnings: {}",
+                self.active_sectors.len(),
+                warnings.join("; ")
+            )
+        };
     }
 }
 
@@ -3974,5 +4282,38 @@ mod tests {
             "expected sec-0019+0008 preloaded north of Nogales, got {ready:?}"
         );
         assert!(ready.len() <= 4);
+    }
+
+    #[test]
+    fn stream_index_excludes_sectors_missing_either_map_file() {
+        let root = std::env::temp_dir().join(format!("ots-sector-stream-{}", std::process::id()));
+        let map_dir = root.join("map/usa");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        for name in ["s-0019+0009.base", "s-0019+0009.aux", "s-0019+0008.base"] {
+            std::fs::write(map_dir.join(name), b"").unwrap();
+        }
+        let vfs = Vfs::open_loose(&root);
+        let sectors = vec![
+            wts_world::map::SectorName {
+                x: -19,
+                z: 9,
+                stem: "s-0019+0009".to_string(),
+            },
+            wts_world::map::SectorName {
+                x: -19,
+                z: 8,
+                stem: "s-0019+0008".to_string(),
+            },
+            wts_world::map::SectorName {
+                x: -19,
+                z: 10,
+                stem: "s-0019+0010".to_string(),
+            },
+        ];
+        assert_eq!(
+            streamable_sector_ids(&vfs, "usa", &sectors),
+            vec![wts_stream::SectorId::new(-19, 9)]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -187,7 +187,8 @@ pub fn build_showroom_renderer(
     width: u32,
     height: u32,
     truck_id: &str,
-) -> Result<(Renderer, bool, Option<String>), String> {
+    paint_finish: &str,
+) -> Result<(Renderer, String, Option<String>), String> {
     let garage_pmd = find_desktop_garage_pmd(vfs);
     let scene = build_showroom_floor_scene();
     let jobs = Jobs::new(2);
@@ -222,18 +223,37 @@ pub fn build_showroom_renderer(
         .set_scene(&flat)
         .map_err(|e| format!("set_scene: {e:#}"))?;
 
-    let mut truck_loaded = false;
-    if let Some(assembled) = truck::assemble_truck_chunk_for_id(vfs, cache, truck_id) {
-        if renderer.add_dynamic(assembled.chunk).is_ok() {
-            let _ = renderer.flush_uploads();
-            let ident_mat = Mat3::IDENTITY.to_cols_array_2d();
-            renderer.set_dynamic_pose([0.0, 0.02, 0.0], [0.0, 0.0, 0.0, 1.0]);
-            renderer.set_dynamic_instance(0, [0.0, 0.02, 0.0], ident_mat);
-            truck_loaded = true;
-        }
-    }
+    let status = match truck::find_truck_pmd_by_id(vfs, truck_id) {
+        None => format!("truck={truck_id}|error=requested truck model not found in mounted VFS"),
+        Some(path) => match truck::assemble_truck_chunk_for_id_with_paint(vfs, cache, truck_id, paint_finish) {
+            None => format!("truck={truck_id}|error=failed to assemble model {path}"),
+            Some(assembled) => {
+                let actual_id = assembled
+                    .truck_path
+                    .split('/')
+                    .rev()
+                    .nth(1)
+                    .unwrap_or(truck_id);
+                match renderer.add_dynamic(assembled.chunk) {
+                    Ok(_) => match renderer.flush_uploads() {
+                        Ok(()) => {
+                            let ident_mat = Mat3::IDENTITY.to_cols_array_2d();
+                            renderer.set_dynamic_pose([0.0, 0.02, 0.0], [0.0, 0.0, 0.0, 1.0]);
+                            renderer.set_dynamic_instance(0, [0.0, 0.02, 0.0], ident_mat);
+                            format!(
+                                "truck={truck_id}|loaded={actual_id}|paint={paint_finish}|model={}",
+                                assembled.truck_path
+                            )
+                        }
+                        Err(e) => format!("truck={truck_id}|error=texture upload failed: {e:#}"),
+                    },
+                    Err(e) => format!("truck={truck_id}|error=renderer rejected model: {e:#}"),
+                }
+            }
+        },
+    };
 
-    Ok((renderer, truck_loaded, garage_pmd))
+    Ok((renderer, status, garage_pmd))
 }
 
 struct MenuSession {
@@ -251,12 +271,16 @@ pub extern "C" fn ots_menu_start(
     game_dir: *const std::ffi::c_char,
     cache_dir: *const std::ffi::c_char,
     truck_id: *const std::ffi::c_char,
+    paint_finish: *const std::ffi::c_char,
     window: *mut std::ffi::c_void,
     width: u32,
     height: u32,
+    out_buf: *mut std::ffi::c_char,
+    out_len: usize,
 ) -> *mut std::ffi::c_void {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if game_dir.is_null() || cache_dir.is_null() {
+            crate::write_out(out_buf, out_len, "ERROR|null game_dir or cache_dir");
             return std::ptr::null_mut();
         }
         let gdir = unsafe { std::ffi::CStr::from_ptr(game_dir) }.to_string_lossy();
@@ -268,18 +292,61 @@ pub extern "C" fn ots_menu_start(
                 .to_string_lossy()
                 .to_string()
         };
-        let Ok(vfs) = crate::open_vfs_resolved(gdir.as_ref()) else {
-            return std::ptr::null_mut();
+        let paint = if paint_finish.is_null() {
+            "Crimson Red".to_string()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(paint_finish) }
+                .to_string_lossy()
+                .to_string()
         };
-        let Ok(mut cache) = Cache::new(std::path::Path::new(cdir.as_ref())) else {
-            return std::ptr::null_mut();
+        let vfs = match crate::open_vfs_resolved(gdir.as_ref()) {
+            Ok(vfs) => vfs,
+            Err(e) => {
+                crate::write_out(out_buf, out_len, &format!("ERROR|Vfs::open: {e}"));
+                return std::ptr::null_mut();
+            }
+        };
+        let mut cache = match Cache::new(std::path::Path::new(cdir.as_ref())) {
+            Ok(cache) => cache,
+            Err(e) => {
+                crate::write_out(out_buf, out_len, &format!("ERROR|Cache::new: {e:#}"));
+                return std::ptr::null_mut();
+            }
         };
         cache.texture_max = 512;
         let w = width.clamp(320, 854) & !1;
         let h = height.clamp(240, 480) & !1;
-        let Ok((renderer, _truck_ok, _garage)) = build_showroom_renderer(&vfs, &cache, w, h, &tid) else {
-            return std::ptr::null_mut();
+        let (renderer, truck_status, _garage) = match build_showroom_renderer(&vfs, &cache, w, h, &tid, &paint) {
+            Ok(built) => built,
+            Err(e) => {
+                crate::write_out(out_buf, out_len, &format!("ERROR|showroom: {e}"));
+                return std::ptr::null_mut();
+            }
         };
+        let required_archives = [
+            "base.scs",
+            "def.scs",
+            "dlc_kenworth_w900.scs",
+            "dlc_kenworth_t680.scs",
+            "dlc_peterbilt_389.scs",
+            "dlc_peterbilt_579.scs",
+        ];
+        let mounted = vfs.archive_names();
+        let missing: Vec<&str> = required_archives
+            .iter()
+            .copied()
+            .filter(|required| {
+                !mounted
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(required))
+            })
+            .collect();
+        let archive_note = if missing.is_empty() {
+            "archives=base,def,all-four-trucks".to_string()
+        } else {
+            format!("archives-missing={}", missing.join(","))
+        };
+        crate::write_out(out_buf, out_len, &format!("{truck_status}|{archive_note}"));
         #[cfg(target_os = "android")]
         let presenter = if !window.is_null() {
             wts_render::present::Presenter::from_android_window(&renderer, window, width, height, false).ok()
@@ -301,7 +368,13 @@ pub extern "C" fn ots_menu_start(
             cam_dist: 12.0,
         })) as *mut std::ffi::c_void
     }));
-    res.unwrap_or(std::ptr::null_mut())
+    match res {
+        Ok(handle) => handle,
+        Err(_) => {
+            crate::write_out(out_buf, out_len, "ERROR|panic while starting showroom");
+            std::ptr::null_mut()
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

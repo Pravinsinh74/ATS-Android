@@ -1803,24 +1803,94 @@ pub fn find_truck_pmd(vfs: &Vfs) -> Option<String> {
     find_first_with_ext(vfs, "/vehicle/truck", ".pmd", 3)
 }
 
-/// Resolves a specific truck ID (e.g. `kenworth_w900`, `peterbilt_389`) to its `truck.pmd`,
-/// falling back cleanly to `find_truck_pmd` if the requested truck is missing.
+fn canonical_truck_id(value: &str) -> String {
+    value
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if matches!(c, '.' | '-' | ' ') { '_' } else { c })
+        .collect()
+}
+
+pub fn showroom_paint_tint(finish: &str) -> [f32; 3] {
+    match finish.trim().to_ascii_lowercase().as_str() {
+        "pacific blue" => [0.06, 0.16, 0.42],
+        "desert gold" => [0.58, 0.31, 0.06],
+        "graphite black" => [0.08, 0.09, 0.11],
+        "arctic white" => [0.72, 0.75, 0.78],
+        _ => [0.58, 0.09, 0.08],
+    }
+}
+
+fn truck_model_from_definition(vfs: &Vfs, path: &str) -> Option<String> {
+    let bytes = vfs.read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        if !matches!(key.trim(), "model" | "truck_model") {
+            continue;
+        }
+        let Some(start) = value.find('"').map(|at| at + 1) else { continue };
+        let Some(model) = value[start..].split('"').next() else { continue };
+        if model.to_ascii_lowercase().ends_with(".pmd") && vfs.contains(model) {
+            return Some(model.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves a specific truck ID without substituting another truck when the requested one is absent.
 pub fn find_truck_pmd_by_id(vfs: &Vfs, truck_id: &str) -> Option<String> {
-    let clean = truck_id.trim();
-    if !clean.is_empty() {
-        let under = clean.replace('.', "_");
-        let dot = clean.replace('_', ".");
-        for cand in [
-            format!("/vehicle/truck/{clean}/truck.pmd"),
-            format!("/vehicle/truck/{under}/truck.pmd"),
-            format!("/vehicle/truck/{dot}/truck.pmd"),
-        ] {
-            if vfs.contains(&cand) {
-                return Some(cand);
+    if truck_id.trim().is_empty() {
+        return find_truck_pmd(vfs);
+    }
+    let wanted = canonical_truck_id(truck_id);
+    let root = "/vehicle/truck";
+    let (_, mut dirs) = vfs.list(root);
+    dirs.sort();
+    for dir in dirs {
+        if canonical_truck_id(&dir) != wanted {
+            continue;
+        }
+        let path = format!("{root}/{dir}/truck.pmd");
+        if vfs.contains(&path) {
+            return Some(path);
+        }
+        if let Some(path) = find_first_with_ext(vfs, &format!("{root}/{dir}"), ".pmd", 2) {
+            if !path.to_ascii_lowercase().contains("shadow")
+                && !path.to_ascii_lowercase().contains("ui_")
+            {
+                return Some(path);
             }
         }
     }
-    find_truck_pmd(vfs)
+
+    let defs_root = "/def/vehicle/truck";
+    let (mut files, mut dirs) = vfs.list(defs_root);
+    files.sort();
+    dirs.sort();
+    for file in files {
+        let Some(stem) = file.strip_suffix(".sii") else { continue };
+        if canonical_truck_id(stem) == wanted {
+            if let Some(path) = truck_model_from_definition(vfs, &format!("{defs_root}/{file}")) {
+                return Some(path);
+            }
+        }
+    }
+    for dir in dirs {
+        if canonical_truck_id(&dir) != wanted {
+            continue;
+        }
+        let subdir = format!("{defs_root}/{dir}");
+        let (mut files, _) = vfs.list(&subdir);
+        files.sort();
+        for file in files.into_iter().filter(|f| f.ends_with(".sii")) {
+            if let Some(path) = truck_model_from_definition(vfs, &format!("{subdir}/{file}")) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// Discovers an ATS 1.32 3D steering wheel `.pmd` for the given truck directory.
@@ -1984,6 +2054,15 @@ pub fn assemble_truck_chunk(vfs: &Vfs, cache: &Cache) -> Option<AssembledTruck> 
 /// Loads and assembles the requested truck ID (e.g. `kenworth_t680`, `peterbilt_389`,
 /// `peterbilt_579`, `kenworth_w900`) plus front/rear tires and rims into a `SharedChunk`.
 pub fn assemble_truck_chunk_for_id(vfs: &Vfs, cache: &Cache, truck_id: &str) -> Option<AssembledTruck> {
+    assemble_truck_chunk_for_id_with_paint(vfs, cache, truck_id, "Crimson Red")
+}
+
+pub fn assemble_truck_chunk_for_id_with_paint(
+    vfs: &Vfs,
+    cache: &Cache,
+    truck_id: &str,
+    paint_finish: &str,
+) -> Option<AssembledTruck> {
     let truck_path = find_truck_pmd_by_id(vfs, truck_id)?;
     let truck = cook_pmd_part(vfs, cache, &truck_path, true, MatRole::Body)?;
 
@@ -2043,7 +2122,14 @@ pub fn assemble_truck_chunk_for_id(vfs: &Vfs, cache: &Cache, truck_id: &str) -> 
         key: path_hash(&truck_path),
         data: truck.mesh.clone(),
     }];
+    let paint_mats = truck.paint_mats;
     let mut materials = truck.materials;
+    let paint_tint = showroom_paint_tint(paint_finish);
+    for (material, is_paint) in materials.iter_mut().zip(paint_mats) {
+        if is_paint {
+            material.tint = paint_tint;
+        }
+    }
     let truck_mat_count = materials.len();
     let mut total_bound_tex = truck.bound_tex;
 
@@ -2919,6 +3005,30 @@ pub fn steering_wheel_basis(flat_xz: bool, wheel_ang_rad: f32) -> Mat3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_truck_resolves_dot_and_underscore_paths_without_fallback() {
+        let root = std::env::temp_dir().join(format!("ots-truck-resolver-{}", std::process::id()));
+        for (dir, file) in [
+            ("kenworth.t680", "truck.pmd"),
+            ("peterbilt_389", "truck.pmd"),
+        ] {
+            let path = root.join("vehicle/truck").join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(file), b"").unwrap();
+        }
+        let vfs = Vfs::open_loose(&root);
+        assert_eq!(
+            find_truck_pmd_by_id(&vfs, "kenworth_t680"),
+            Some("/vehicle/truck/kenworth.t680/truck.pmd".to_string())
+        );
+        assert_eq!(
+            find_truck_pmd_by_id(&vfs, "peterbilt.389"),
+            Some("/vehicle/truck/peterbilt_389/truck.pmd".to_string())
+        );
+        assert_eq!(find_truck_pmd_by_id(&vfs, "peterbilt_579"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn road_ground_picks_nearest_segment_and_tangent() {

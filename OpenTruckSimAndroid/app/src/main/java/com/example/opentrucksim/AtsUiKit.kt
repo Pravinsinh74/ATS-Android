@@ -7,8 +7,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -42,6 +45,13 @@ object AtsUiKit {
     const val DEFAULT_GAME_DIR = "/storage/emulated/0/PSP/Games/American Truck Simulator Oregon"
 
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).roundToInt()
+
+    data class WorldMapBackground(
+        val bitmap: Bitmap,
+        val centerX: Float,
+        val centerZ: Float,
+        val halfSize: Float,
+    )
 
     fun hasAllFilesAccess(): Boolean {
         return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
@@ -422,6 +432,7 @@ object AtsUiKit {
         footer: LinearLayout? = null,
         onCopyReport: (() -> Unit)? = null,
         onOpenDiagnostics: (() -> Unit)? = null,
+        onMissingTexturePaths: (() -> String)? = null,
         onAudioChanged: (() -> Unit)? = null,
         onGameDirChanged: ((String) -> Unit)? = null,
         onTitleChanged: ((String) -> Unit)? = null,
@@ -616,11 +627,23 @@ object AtsUiKit {
                     if (onOpenDiagnostics != null) {
                         container.addView(makeScsRow(ctx, "Inspect & Parse 1.32 Formats", "Open archive browser, fixture exporter & full format log", "OPEN") { onOpenDiagnostics() })
                     }
+                    if (onMissingTexturePaths != null) {
+                        val paths = onMissingTexturePaths().trim().ifBlank { "No unresolved material paths recorded." }
+                        container.addView(makeScsRow(ctx, "Unresolved Material Paths", "Up to 20 unique .mat, .tobj, and .dds paths from the latest world load", "${paths.lineSequence().count()}"))
+                        container.addView(TextView(ctx).apply {
+                            text = paths
+                            setTextColor(COLOR_TEXT)
+                            textSize = 10f
+                            typeface = Typeface.MONOSPACE
+                            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                            setBackgroundColor(COLOR_CARD_DARK)
+                        })
+                    }
                 }
             }
-            val bar = makeActionBar(ctx, secondaryText = "HUB", onSecondary = { showHub() }, primaryText = "APPLY", onPrimary = {
+            val bar = makeActionBar(ctx, secondaryText = "BACK", onSecondary = { showHub() }, primaryText = "APPLY", onPrimary = {
                 onApply()
-                onClose()
+                showHub()
             })
             if (footer != null) setFooter(footer, bar) else container.addView(bar)
         }
@@ -802,43 +825,50 @@ object AtsUiKit {
             setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
             layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.46f)
         }
+        val detailContent = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val detailScroll = ScrollView(ctx).apply {
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
+            addView(detailContent)
+        }
+        detail.addView(detailScroll)
+        if (onOpenShowroom != null) {
+            detail.addView(Button(ctx).apply {
+                text = "INSPECT IN 3D"
+                setTextColor(COLOR_TEXT)
+                textSize = 10f
+                setBackgroundResource(R.drawable.ats_btn_glass)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 30)).apply { topMargin = dp(ctx, 8) }
+                setOnClickListener { onOpenShowroom(currentId) }
+            })
+        }
 
         val rows = mutableListOf<Pair<String, View>>()
         fun renderDetail(id: String, name: String) {
             currentId = id
             rows.forEach { (rid, v) -> v.isSelected = (rid == id) }
-            detail.removeAllViews()
+            detailContent.removeAllViews()
             loadUiIcon(ctx, "ico_truck.png")?.let { bmp ->
-                detail.addView(ImageView(ctx).apply {
+                detailContent.addView(ImageView(ctx).apply {
                     setImageBitmap(bmp)
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     layoutParams = LinearLayout.LayoutParams(dp(ctx, 52), dp(ctx, 36)).apply { bottomMargin = dp(ctx, 6) }
                 })
             }
-            detail.addView(TextView(ctx).apply { text = name.uppercase(); setTextColor(COLOR_TEXT); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
-            detail.addView(TextView(ctx).apply { text = if (id == selectedTruckId) "ACTIVE RIG" else "OWNED — PARKED IN GARAGE"; setTextColor(COLOR_ACCENT); textSize = 10.5f; setPadding(0, dp(ctx, 2), 0, dp(ctx, 8)) })
-            detail.addView(makeDivider(ctx))
+            detailContent.addView(TextView(ctx).apply { text = name.uppercase(); setTextColor(COLOR_TEXT); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+            detailContent.addView(TextView(ctx).apply { text = if (id == selectedTruckId) "ACTIVE RIG" else "OWNED — PARKED IN GARAGE"; setTextColor(COLOR_ACCENT); textSize = 10.5f; setPadding(0, dp(ctx, 2), 0, dp(ctx, 8)) })
+            detailContent.addView(makeDivider(ctx))
             for ((k, v) in listOf(
                 "Chassis" to "6x4 Long Sleeper",
                 "Engine" to "455–600 HP Diesel",
                 "Home Garage" to garageCity.ifBlank { "nogales" }.replace('_', ' ').replaceFirstChar { it.uppercase() },
                 "Status" to if (id == selectedTruckId) "Assigned" else "Ready to Drive",
             )) {
-                detail.addView(LinearLayout(ctx).apply {
+                detailContent.addView(LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, dp(ctx, 5), 0, 0)
                     addView(TextView(ctx).apply { text = k; setTextColor(COLOR_MUTED); textSize = 11.5f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
                     addView(TextView(ctx).apply { text = v; setTextColor(COLOR_TEXT); textSize = 11.5f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
-                })
-            }
-            if (onOpenShowroom != null) {
-                detail.addView(Button(ctx).apply {
-                    text = "INSPECT IN 3D"
-                    setTextColor(COLOR_TEXT)
-                    textSize = 10f
-                    setBackgroundResource(R.drawable.ats_btn_glass)
-                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 30)).apply { topMargin = dp(ctx, 10) }
-                    setOnClickListener { onOpenShowroom(currentId) }
                 })
             }
         }
@@ -909,38 +939,12 @@ object AtsUiKit {
         onBack: () -> Unit,
         footer: LinearLayout? = null,
         cityPoints: List<CityPoint>? = null,
+        mapBackground: WorldMapBackground? = null,
     ) {
         container.removeAllViews()
         val ptsInput: List<CityPoint> = cityPoints?.takeIf { it.isNotEmpty() }
             ?: cities.mapIndexed { i, n -> CityPoint(n, (i % 6) * 10000f, (i / 6) * 10000f, false) }
         var pickedCity = selectedCity.ifBlank { ptsInput.firstOrNull()?.name ?: "nogales" }
-        var zoom = 1.0f
-
-        // Compute Prim's MST over real (X, Z) coordinates so there are NO criss-crossing spiderweb lines.
-        val edges = mutableListOf<Pair<Int, Int>>()
-        if (ptsInput.size >= 2) {
-            val inTree = BooleanArray(ptsInput.size)
-            inTree[0] = true
-            for (step in 1 until ptsInput.size) {
-                var bestU = -1
-                var bestV = -1
-                var bestD = Float.MAX_VALUE
-                for (u in ptsInput.indices) {
-                    if (!inTree[u]) continue
-                    for (v in ptsInput.indices) {
-                        if (inTree[v]) continue
-                        val d = kotlin.math.hypot(ptsInput[u].x - ptsInput[v].x, ptsInput[u].z - ptsInput[v].z)
-                        if (d < bestD) {
-                            bestD = d; bestU = u; bestV = v
-                        }
-                    }
-                }
-                if (bestV >= 0) {
-                    inTree[bestV] = true
-                    edges.add(bestU to bestV)
-                }
-            }
-        }
 
         val hasReal = ptsInput.any { it.hasCoords }
         val minX = ptsInput.minOfOrNull { it.x } ?: 0f
@@ -949,12 +953,37 @@ object AtsUiKit {
         val maxZ = ptsInput.maxOfOrNull { it.z } ?: 1f
         val spanX = (maxX - minX).coerceAtLeast(1f)
         val spanZ = (maxZ - minZ).coerceAtLeast(1f)
+        val activeCity = ptsInput.firstOrNull { it.name.equals(selectedCity, ignoreCase = true) }
+        var zoom = if (activeCity?.hasCoords == true && mapBackground != null) 1.8f else 1.0f
+        val fallbackCenterX = (minX + maxX) * 0.5f
+        val fallbackCenterZ = (minZ + maxZ) * 0.5f
+        var focusX = activeCity?.x ?: mapBackground?.centerX ?: fallbackCenterX
+        var focusZ = activeCity?.z ?: mapBackground?.centerZ ?: fallbackCenterZ
+        var lastTouchX = 0f
+        var lastTouchY = 0f
+
+        fun cityKey(name: String): String = name.lowercase().filter { it.isLetterOrDigit() }
+        val cityByKey = ptsInput.filter { it.hasCoords }.associateBy { cityKey(it.name) }
+        fun routeCities(vararg names: String): List<CityPoint> =
+            names.mapNotNull { name -> cityByKey[cityKey(name)] }
+        val corridors = listOf(
+            "I-5" to routeCities("portland", "salem", "eugene", "medford", "redding", "sacramento", "stockton", "fresno", "bakersfield", "los_angeles"),
+            "I-10" to routeCities("los_angeles", "phoenix", "tucson", "las_cruces"),
+            "I-15" to routeCities("barstow", "las_vegas"),
+            "I-40" to routeCities("barstow", "kingman", "flagstaff", "gallup", "albuquerque", "tucumcari"),
+            "I-80" to routeCities("san_francisc", "sacramento", "reno", "winnemucca", "elko"),
+            "I-84" to routeCities("portland", "pendleton", "ontario"),
+            "US-101" to routeCities("los_angeles", "santa_maria", "san_francisc", "eureka", "newport"),
+            "US-93" to routeCities("las_vegas", "kingman", "phoenix"),
+            "I-19" to routeCities("nogales", "tucson"),
+        ).filter { it.second.size >= 2 }
 
         val mapCanvas = object : View(ctx) {
             private val bg = Paint().apply { color = Color.parseColor("#464438") }
             private val grid = Paint().apply { color = Color.parseColor("#2A6E6B58"); strokeWidth = 1.2f }
             private val hwyBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22211C"); strokeWidth = 7f; strokeCap = Paint.Cap.ROUND }
             private val hwy = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EEB834"); strokeWidth = 3.8f; strokeCap = Paint.Cap.ROUND }
+            private val routeLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT; textSize = 11f; isFakeBoldText = true; setShadowLayer(2f, 0f, 1f, Color.BLACK) }
             private val route = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E42A22"); strokeWidth = 4.2f; strokeCap = Paint.Cap.ROUND }
             private val pin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5") }
             private val pinCur = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5BC0EB") }
@@ -967,39 +996,51 @@ object AtsUiKit {
                 val w = width.toFloat()
                 val h = height.toFloat()
                 c.drawRect(0f, 0f, w, h, bg)
-                val step = 52f * zoom
-                var gx = 0f
-                while (gx < w) { c.drawLine(gx, 0f, gx, h, grid); gx += step }
-                var gy = 0f
-                while (gy < h) { c.drawLine(0f, gy, w, gy, grid); gy += step }
-
                 val padX = 52f
                 val padY = 26f
                 val availW = (w - padX * 2f).coerceAtLeast(10f)
                 val availH = (h - padY * 2f).coerceAtLeast(10f)
-                // Preserve real West-to-East / North-to-South aspect ratio
-                val baseScale = minOf(availW / spanX, availH / spanZ) * zoom
+                val mapHalf = mapBackground?.halfSize ?: maxOf(spanX, spanZ) * 0.5f
+                val baseScale = minOf(availW / (mapHalf * 2f), availH / (mapHalf * 2f)) * zoom
                 val cx = w * 0.5f
                 val cy = h * 0.5f
-                val midX = (minX + maxX) * 0.5f
-                val midZ = (minZ + maxZ) * 0.5f
+                fun screenX(x: Float) = cx + (x - focusX) * baseScale
+                fun screenY(z: Float) = cy + (z - focusZ) * baseScale
+
+                mapBackground?.let { map ->
+                    val half = map.halfSize
+                    val rect = RectF(
+                        screenX(map.centerX - half),
+                        screenY(map.centerZ - half),
+                        screenX(map.centerX + half),
+                        screenY(map.centerZ + half),
+                    )
+                    c.drawBitmap(map.bitmap, null, rect, Paint(Paint.FILTER_BITMAP_FLAG))
+                } ?: run {
+                    val step = 52f * zoom
+                    var gx = 0f
+                    while (gx < w) { c.drawLine(gx, 0f, gx, h, grid); gx += step }
+                    var gy = 0f
+                    while (gy < h) { c.drawLine(0f, gy, w, gy, grid); gy += step }
+                }
 
                 val screenPts = ptsInput.map { cp ->
-                    val px = (cx + (cp.x - midX) * baseScale).coerceIn(22f, w - 22f)
-                    val py = (cy + (cp.z - midZ) * baseScale).coerceIn(18f, h - 18f)
+                    val px = screenX(cp.x)
+                    val py = screenY(cp.z)
                     Triple(cp.name, px, py)
                 }
 
-                // Draw clean MST highway backbone (no spiderweb!)
-                for ((u, v) in edges) {
-                    val (_, x0, y0) = screenPts[u]
-                    val (_, x1, y1) = screenPts[v]
-                    c.drawLine(x0, y0, x1, y1, hwyBorder)
-                }
-                for ((u, v) in edges) {
-                    val (_, x0, y0) = screenPts[u]
-                    val (_, x1, y1) = screenPts[v]
-                    c.drawLine(x0, y0, x1, y1, hwy)
+                for ((name, citiesOnRoute) in corridors) {
+                    val path = Path()
+                    citiesOnRoute.forEachIndexed { index, city ->
+                        val px = screenX(city.x)
+                        val py = screenY(city.z)
+                        if (index == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    c.drawPath(path, hwyBorder)
+                    c.drawPath(path, hwy)
+                    val middle = citiesOnRoute[citiesOnRoute.size / 2]
+                    c.drawText(name, screenX(middle.x) + 4f, screenY(middle.z) - 4f, routeLabel)
                 }
 
                 val curPt = screenPts.firstOrNull { it.first == selectedCity }
@@ -1030,6 +1071,35 @@ object AtsUiKit {
                     }
                 }
                 c.drawText(if (hasReal) "N ▲  (Real ATS Coords)" else "N ▲", 10f, 18f, compassPaint)
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val padX = 52f
+                        val padY = 26f
+                        val mapHalf = mapBackground?.halfSize ?: maxOf(spanX, spanZ) * 0.5f
+                        val scale = minOf(
+                            (width - padX * 2f).coerceAtLeast(10f) / (mapHalf * 2f),
+                            (height - padY * 2f).coerceAtLeast(10f) / (mapHalf * 2f),
+                        ) * zoom
+                        if (scale > 0f) {
+                            focusX -= (event.x - lastTouchX) / scale
+                            focusZ -= (event.y - lastTouchY) / scale
+                        }
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> return true
+                }
+                return true
             }
         }
 
@@ -1064,7 +1134,12 @@ object AtsUiKit {
                     setPadding(0, 0, 0, 0)
                     setBackgroundResource(R.drawable.ats_btn_glass)
                     layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 28))
-                    setOnClickListener { zoom = 1.0f; mapCanvas.invalidate() }
+                    setOnClickListener {
+                        zoom = 1.0f
+                        focusX = mapBackground?.centerX ?: fallbackCenterX
+                        focusZ = mapBackground?.centerZ ?: fallbackCenterZ
+                        mapCanvas.invalidate()
+                    }
                 })
             })
         }
@@ -1087,6 +1162,10 @@ object AtsUiKit {
                 layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(ctx, 6) }
                 setOnClickListener {
                     pickedCity = cName
+                    if (cp.hasCoords) {
+                        focusX = cp.x
+                        focusZ = cp.z
+                    }
                     cityBtns.forEach { (cn, v) ->
                         (v as TextView).setTextColor(if (cn == pickedCity) COLOR_DARK_TEXT else COLOR_TEXT)
                         v.setBackgroundResource(if (cn == pickedCity) R.drawable.ats_btn_amber else R.drawable.ats_btn_glass)

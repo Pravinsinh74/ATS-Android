@@ -1,6 +1,7 @@
 package com.example.opentrucksim
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Bundle
@@ -21,6 +22,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
@@ -125,6 +128,10 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         surfaceView = findViewById(R.id.worldSurface)
         hudText = findViewById(R.id.worldHud)
+        val rightControls = findViewById<Button>(R.id.btnCycleJob).parent as View
+        hudText.post {
+            hudText.maxWidth = (rightControls.left - hudText.left - AtsUiKit.dp(this, 8)).coerceAtLeast(0)
+        }
         adviserPanel = findViewById(R.id.adviserPanel)
         adviserMap = findViewById(R.id.adviserMap)
         adviserSpeed = findViewById(R.id.adviserSpeed)
@@ -411,6 +418,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
         pauseBody.removeAllViews()
         pauseFooter.removeAllViews()
         pauseFooter.visibility = View.GONE
+        findViewById<Button>(R.id.btnPauseClose).visibility = View.VISIBLE
         pauseOverlay.visibility = View.VISIBLE
     }
 
@@ -439,11 +447,13 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun openCitiesOverlay() {
         val dir = gameDir
         showPausePanel("WORLD MAP")
+        findViewById<Button>(R.id.btnPauseClose).visibility = View.GONE
         addPauseRow("Loading verified cities...") {}
         menuWorker.execute {
             val raw = bridge.nativeListCities(dir)
             val points = AtsUiKit.parseCityPoints(raw)
             val names = points.map { it.name }
+            val mapBackground = decodeWorldMapBackground(bridge.nativeLoadWorldMapRgba(dir))
             runOnUiThread {
                 pauseTitle.text = "WORLD MAP  (${names.size} CITIES)"
                 AtsUiKit.buildWorldMapPanel(
@@ -461,9 +471,37 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     onBack = { openPauseOverlay() },
                     footer = pauseFooter,
                     cityPoints = points,
+                    mapBackground = mapBackground,
                 )
             }
         }
+    }
+
+    private fun decodeWorldMapBackground(raw: ByteArray?): AtsUiKit.WorldMapBackground? {
+        if (raw == null || raw.size < 20) return null
+        val header = ByteBuffer.wrap(raw, 0, 20).order(ByteOrder.LITTLE_ENDIAN)
+        val width = header.int
+        val height = header.int
+        val centerX = header.float
+        val centerZ = header.float
+        val halfSize = header.float
+        val pixels = width.toLong() * height.toLong()
+        if (width <= 0 || height <= 0 || pixels > 4_000_000L || raw.size.toLong() != 20L + pixels * 4L || halfSize <= 0f) {
+            return null
+        }
+        val colors = IntArray(pixels.toInt())
+        var offset = 20
+        for (i in colors.indices) {
+            colors[i] = Color.argb(
+                raw[offset + 3].toInt() and 0xff,
+                raw[offset].toInt() and 0xff,
+                raw[offset + 1].toInt() and 0xff,
+                raw[offset + 2].toInt() and 0xff,
+            )
+            offset += 4
+        }
+        val bitmap = Bitmap.createBitmap(colors, width, height, Bitmap.Config.ARGB_8888)
+        return AtsUiKit.WorldMapBackground(bitmap, centerX, centerZ, halfSize)
     }
 
     private fun openJobsOverlay() {
@@ -509,9 +547,10 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
             },
             onClose = { openPauseOverlay() },
             footer = pauseFooter,
+            onMissingTexturePaths = { bridge.nativeMissingTexturePaths() },
             onCopyReport = {
                 val clip = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.21.0")
+                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.23.0-android-port")
                 val extra = if (prefs.lastGfxReport.isNotBlank()) "\n${prefs.lastGfxReport}" else ""
                 val summary = "OpenATS $ver | preset=${prefs.presetLabel()} | truck=${prefs.selectedTruck} | city=${prefs.selectedCity} | dir=$gameDir$extra"
                 clip.setPrimaryClip(android.content.ClipData.newPlainText("ATS Report", summary))

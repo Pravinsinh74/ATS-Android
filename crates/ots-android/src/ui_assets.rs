@@ -266,6 +266,108 @@ pub fn load_menu_bg_rgba(game_dir: &str) -> Result<(u32, u32, Vec<u8>, String), 
     load_menu_bg_rgba_from_vfs(&vfs)
 }
 
+pub struct WorldMapRgba {
+    pub width: u32,
+    pub height: u32,
+    pub center_x: f32,
+    pub center_z: f32,
+    pub half_size: f32,
+    pub rgba: Vec<u8>,
+}
+
+fn stitch_map_quadrants(
+    decoded: &[(u32, u32, Vec<u8>)],
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if decoded.len() != 4 {
+        return Err("world map requires four quadrants".to_string());
+    }
+    let (tile_w, tile_h) = (decoded[0].0, decoded[0].1);
+    if decoded
+        .iter()
+        .any(|(w, h, _)| *w != tile_w || *h != tile_h)
+    {
+        return Err("world-map quadrant textures have different dimensions".to_string());
+    }
+    let (width, height) = (tile_w * 2, tile_h * 2);
+    let mut rgba = vec![0; width as usize * height as usize * 4];
+    for (i, (_, _, tile)) in decoded.iter().enumerate() {
+        let col = i / 2;
+        let row = i % 2;
+        let row_bytes = tile_w as usize * 4;
+        for y in 0..tile_h as usize {
+            let src = y * row_bytes;
+            let dst =
+                ((row * tile_h as usize + y) * width as usize + col * tile_w as usize) * 4;
+            rgba[dst..dst + row_bytes].copy_from_slice(&tile[src..src + row_bytes]);
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Decodes the four ATS world-map quadrants and uses the map definition's world bounds.
+pub fn load_world_map_rgba(game_dir: &str) -> Result<WorldMapRgba, String> {
+    let vfs = crate::open_vfs_resolved(game_dir)?;
+    let map_data = wts_formats::defs::units(&vfs, "/def/map_data.sii")
+        .into_iter()
+        .find(|unit| unit.kind == "map_data")
+        .ok_or_else(|| "map_data unit missing from /def/map_data.sii".to_string())?;
+    let numbers = |value: &str| -> Vec<f32> {
+        value
+            .split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    };
+    let center = numbers(
+        map_data
+            .get("ui_map_center")
+            .ok_or_else(|| "ui_map_center missing from map_data".to_string())?,
+    );
+    if center.len() < 2 {
+        return Err("ui_map_center must contain two coordinates".to_string());
+    }
+    let size_km = numbers(
+        map_data
+            .get("ui_map_size")
+            .ok_or_else(|| "ui_map_size missing from map_data".to_string())?,
+    )
+    .first()
+    .copied()
+    .filter(|size| size.is_finite() && *size > 0.0)
+    .ok_or_else(|| "ui_map_size is invalid".to_string())?;
+    let half_size = size_km * 25.0;
+
+    let mut decoded = Vec::with_capacity(4);
+    for i in 0..4 {
+        let mut first_error = None;
+        let mut image = None;
+        for ext in ["mat", "tobj", "dds"] {
+            let path = format!("/material/ui/map/map{i}.{ext}");
+            if !vfs.contains(&path) {
+                continue;
+            }
+            match decode_vfs_image_rgba(&vfs, &path, 768) {
+                Some(image_data) => {
+                    image = Some(image_data);
+                    break;
+                }
+                None => first_error = Some(format!("failed to decode {path}")),
+            }
+        }
+        decoded.push(image.ok_or_else(|| {
+            first_error.unwrap_or_else(|| format!("map{i} texture missing under /material/ui/map"))
+        })?);
+    }
+    let (width, height, rgba) = stitch_map_quadrants(&decoded)?;
+    Ok(WorldMapRgba {
+        width,
+        height,
+        center_x: center[0],
+        center_z: center[1],
+        half_size,
+        rgba,
+    })
+}
+
 pub(crate) fn load_menu_bg_rgba_from_vfs(vfs: &Vfs) -> Result<(u32, u32, Vec<u8>, String), String> {
     // 1. Check common explicit ATS 1.32 loading/desktop backdrop paths first.
     let explicit = [
@@ -854,5 +956,18 @@ mod tests {
             }
         }
         assert_eq!(score_menu_backdrop(640, 360, &scenic), 2);
+    }
+
+    #[test]
+    fn world_map_quadrants_stitch_in_north_west_south_west_north_east_south_east_order() {
+        let tile = |r| (1, 1, vec![r, 0, 0, 255]);
+        let (width, height, rgba) =
+            stitch_map_quadrants(&[tile(1), tile(2), tile(3), tile(4)]).unwrap();
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(
+            rgba.chunks_exact(4).map(|pixel| pixel[0]).collect::<Vec<_>>(),
+            [1, 3, 2, 4]
+        );
+        assert!(stitch_map_quadrants(&[tile(1), tile(2), tile(3), (2, 1, vec![4; 8])]).is_err());
     }
 }

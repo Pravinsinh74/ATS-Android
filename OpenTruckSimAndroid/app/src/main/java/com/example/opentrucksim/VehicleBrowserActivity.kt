@@ -305,14 +305,11 @@ class VehicleBrowserActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val startId = selectedTruckId
 
         renderThread = Thread({
-            var handle = bridge.nativeMenuStart(gameDir, cacheDir, startId, surface, rw, rh)
+            val startStatus = arrayOf("")
+            var handle = bridge.nativeMenuStart(gameDir, cacheDir, startId, prefs.truckPaint, surface, rw, rh, startStatus)
             activeHandle = handle
             runOnUiThread {
-                statusTv.text = if (handle != 0L) {
-                    "Drag to orbit 360° • +/− Zoom"
-                } else {
-                    "3D preview unavailable for current archive path"
-                }
+                statusTv.text = showroomStatus(startStatus[0], handle != 0L)
             }
             if (handle == 0L) {
                 running.set(false)
@@ -325,10 +322,11 @@ class VehicleBrowserActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         pendingSwitchId = null
                         runOnUiThread { statusTv.text = "Loading ${labelOf(sw)}..." }
                         bridge.nativeMenuStop(handle)
-                        handle = bridge.nativeMenuStart(gameDir, cacheDir, sw, surface, rw, rh)
+                        val switchStatus = arrayOf("")
+                        handle = bridge.nativeMenuStart(gameDir, cacheDir, sw, prefs.truckPaint, surface, rw, rh, switchStatus)
                         activeHandle = handle
                         runOnUiThread {
-                            statusTv.text = if (handle != 0L) "Drag to orbit 360° • +/− Zoom" else "Failed to load ${labelOf(sw)}"
+                            statusTv.text = showroomStatus(switchStatus[0], handle != 0L)
                         }
                         if (handle == 0L) break
                     }
@@ -345,6 +343,15 @@ class VehicleBrowserActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 activeHandle = 0L
             }
         }, "ots-vehicle-browser").also { it.start() }
+    }
+
+    private fun showroomStatus(raw: String, rendererStarted: Boolean): String {
+        val status = raw.substringBefore("|model=").replace('|', ' ')
+        return if (rendererStarted) {
+            "$status\nDrag to orbit 360° • +/− Zoom"
+        } else {
+            status.ifBlank { "3D preview failed to start" }
+        }
     }
 
     private fun stopShowroom() {

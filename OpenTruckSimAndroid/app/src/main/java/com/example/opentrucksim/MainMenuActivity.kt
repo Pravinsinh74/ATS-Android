@@ -857,9 +857,10 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             onApply = { refreshHeader() },
             onClose = { closeDrawer() },
             footer = drawerFooter,
+            onMissingTexturePaths = { bridge.nativeMissingTexturePaths() },
             onCopyReport = {
                 val clip = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.21.0")
+                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.23.0-android-port")
                 val extra = if (prefs.lastGfxReport.isNotBlank()) "\n${prefs.lastGfxReport}" else ""
                 val summary = "OpenATS $ver | preset=${prefs.presetLabel()} | truck=${prefs.selectedTruck} | city=${prefs.selectedCity} | dir=${prefs.gameDir}$extra"
                 clip.setPrimaryClip(android.content.ClipData.newPlainText("ATS Report", summary))
