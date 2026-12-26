@@ -1501,13 +1501,13 @@ impl AndroidStreamLoader {
 
 impl wts_stream::SectorLoader for AndroidStreamLoader {
     fn size_hint(&self, _id: wts_stream::SectorId) -> u64 {
-        48 * 1024 * 1024
+        16 * 1024 * 1024
     }
 
     fn begin_load(&mut self, id: wts_stream::SectorId) {
         self.pending.push(wts_stream::LoaderEvent::Loaded {
             id,
-            bytes: 48 * 1024 * 1024,
+            bytes: 16 * 1024 * 1024,
         });
         self.dirty = true;
     }
@@ -1969,7 +1969,7 @@ fn start_world_inner(
 
     let gfx = preset_for(opts.preset);
     let render_radius = gfx.radius;
-    let sector_limit = opts.sector_limit.clamp(1, 6);
+    let sector_limit = opts.sector_limit.clamp(1, 25).max(9);
     let ai_count = opts.ai_count.min(10);
     let fov_deg = opts.fov_deg.clamp(50.0, 85.0);
     let steer_sens = opts.steer_sens.clamp(0.4, 1.8);
@@ -2015,7 +2015,7 @@ fn start_world_inner(
         ];
         chosen_sectors = vec![picked];
     }
-    chosen_sectors.truncate(4);
+    chosen_sectors.truncate(sector_limit);
 
     let sec_stem = chosen_sectors[0].stem.clone();
     // Directly probe .base / .data / .aux for exact diagnostic reporting (since Android drops stderr).
@@ -2058,15 +2058,14 @@ fn start_world_inner(
 
     if let Some(np) = pick_spawn_node(&loaded) {
         center = [np[0], np[1] + 16.0, np[2]];
-        // Preload up to sector_limit adjacent sectors immediately around the picked spawn node.
-        let mut near = index.sectors_in([
-            center[0] - preload_half,
-            center[2] - preload_half,
-            center[0] + preload_half,
-            center[2] + preload_half,
-        ]);
-        near.truncate(sector_limit);
-        if near.len() > chosen_sectors.len() {
+        // Load the full 3x3 sector neighborhood around the live spawn point.
+        let cid = wts_stream::WorldPos(glam::DVec3::from_array(center)).sector();
+        let near: Vec<&wts_world::map::SectorName> = index
+            .sectors
+            .iter()
+            .filter(|sn| (sn.x - cid.x).abs() <= 1 && (sn.z - cid.z).abs() <= 1)
+            .collect();
+        if !near.is_empty() {
             if let Ok(more) = wts_world::map::load(&vfs, &jobs, map_name, &near) {
                 loaded = more;
                 chosen_sectors = near;
@@ -2520,8 +2519,9 @@ fn start_world_inner(
         .collect();
     let stream_index = wts_stream::SectorIndex::from_ids(stream_ids);
     let stream_cfg = wts_stream::StreamConfig {
-        load_radius: 1_500.0,
-        unload_radius: 2_200.0,
+        load_radius: wts_stream::SECTOR_SIZE * 1.45,
+        unload_radius: wts_stream::SECTOR_SIZE * 2.25,
+        max_in_flight: 16,
         budget_bytes: 512 * 1024 * 1024,
         ..wts_stream::StreamConfig::default()
     };
@@ -3698,16 +3698,27 @@ pub extern "C" fn ots_world_step(
 }
 
 impl WorldSession {
-    /// Drives upstream `wts_stream::Streamer` and reloads/unloads neighboring sectors when the
-    /// focus moves > 250 m or crosses a sector boundary. Strictly capped to `self.sector_limit`
-    /// nearest sectors inside a 512 MB budget for 8 GB RAM Mali stability.
+    /// Drives upstream `wts_stream::Streamer` and reloads/unloads a live 3x3 neighborhood
+    /// around the player's current sector when the focus moves or crosses a sector boundary.
+    /// Distant sectors are evicted by the streamer's unload radius.
     fn maybe_stream_sectors(&mut self, focus: [f64; 3], dt: f64) {
         let dx = focus[0] - self.last_stream_pos[0];
         let dz = focus[2] - self.last_stream_pos[2];
         let moved_sq = dx * dx + dz * dz;
         let cur_id = wts_stream::WorldPos(glam::DVec3::from_array(focus)).sector();
         let prev_id = wts_stream::WorldPos(glam::DVec3::from_array(self.last_stream_pos)).sector();
-        if moved_sq < (250.0 * 250.0) && cur_id == prev_id {
+        let mut desired: Vec<wts_stream::SectorId> = Vec::with_capacity(9);
+        for oz in -1..=1 {
+            for ox in -1..=1 {
+                let nx = cur_id.x + ox;
+                let nz = cur_id.z + oz;
+                if self.map_index.sectors.iter().any(|sn| sn.x == nx && sn.z == nz) {
+                    desired.push(wts_stream::SectorId::new(nx, nz));
+                }
+            }
+        }
+        desired.sort_unstable();
+        if moved_sq < (250.0 * 250.0) && cur_id == prev_id && desired == self.active_sectors {
             return;
         }
         self.last_stream_pos = focus;
@@ -3720,15 +3731,14 @@ impl WorldSession {
             .update(wp, glam::DVec3::ZERO, dt, &mut self.stream_loader);
         self.stream_loader.dirty = false;
 
-        let mut ready: Vec<wts_stream::SectorId> = self.streamer.ready().collect();
-        ready.sort_by(|a, b| {
-            let da = a.ground_distance(wp);
-            let db = b.ground_distance(wp);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        ready.truncate(self.sector_limit);
+        let available: Vec<wts_stream::SectorId> = self.streamer.ready().collect();
+        let mut ready: Vec<wts_stream::SectorId> = desired
+            .iter()
+            .copied()
+            .filter(|id| available.contains(id))
+            .collect();
         ready.sort_unstable();
-        if ready.is_empty() || ready == self.active_sectors {
+        if ready.is_empty() || ready.len() < desired.len() || ready == self.active_sectors {
             return;
         }
 

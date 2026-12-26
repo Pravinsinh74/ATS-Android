@@ -16,6 +16,77 @@ use wts_stream::SectorId;
 
 use crate::gpu_types::{DrawItem, FX_AMOD, FX_DIF, FX_GLASS, FX_GRASS, FX_LEAVES, FX_MULT, FX_MSDF, FX_MULT_IAMOD, FX_OCLU, FX_OVER_OPAC, FX_SIGN, FX_UNLIT, FX_WEIGHT, FX_WEIGHT_TG, FX_GROUND2, Instance, MAT_BLEND, MAT_CUTOUT, MAT_DECAL, MAT_MULT, MAT_GLOW, MAT_LIGHT, MAT_VEG, MAT_WATER, Material, NO_TEXTURE, split};
 
+const FALLBACK_DESERT_SAND: [f32; 3] = [0.36, 0.29, 0.20];
+const FALLBACK_ASPHALT: [f32; 3] = [0.14, 0.14, 0.15];
+const FALLBACK_BUILDING: [f32; 3] = [0.30, 0.27, 0.23];
+
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_write(prio: i32, tag: *const std::os::raw::c_char, text: *const std::os::raw::c_char) -> i32;
+}
+
+/// Logs up to 15 unresolved `.mat`/`.tobj`/`.dds` paths to Android logcat (or stderr when verbose).
+fn log_unresolved_path(msg: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if n >= 15 {
+        return;
+    }
+    let line = format!("UNRESOLVED_PATH[{}/15] {msg}", n + 1);
+    #[cfg(target_os = "android")]
+    unsafe {
+        let tag = b"OpenTruckSim\0";
+        let mut text = line.into_bytes();
+        text.push(0);
+        __android_log_write(
+            4,
+            tag.as_ptr() as *const std::os::raw::c_char,
+            text.as_ptr() as *const std::os::raw::c_char,
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if std::env::var_os("WTS_VERBOSE").is_some() {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn log_missing_texture(vfs: &Vfs, mat: &str, tobj: &str) {
+    if !vfs.contains(tobj) {
+        log_unresolved_path(&format!(".tobj {tobj} (from .mat {mat})"));
+        return;
+    }
+    match vfs.read(tobj) {
+        Ok(bytes) => match wts_formats::texture::loose_tobj(&bytes) {
+            Ok((dds, _)) => {
+                if !vfs.contains(&dds) {
+                    log_unresolved_path(&format!(".dds {dds} (from .tobj {tobj}, .mat {mat})"));
+                } else {
+                    log_unresolved_path(&format!(".tobj {tobj} -> .dds {dds} decode failed (from .mat {mat})"));
+                }
+            }
+            Err(e) => log_unresolved_path(&format!(".tobj {tobj} parse failed: {e} (from .mat {mat})")),
+        },
+        Err(e) => log_unresolved_path(&format!(".tobj {tobj} read failed: {e} (from .mat {mat})")),
+    }
+}
+
+fn cache_texture_checked(
+    vfs: &Vfs,
+    cache: &Cache,
+    mat: &str,
+    tobj: &str,
+) -> Option<Arc<CookedTexture>> {
+    let texture = cache.texture(vfs, tobj);
+    if texture.is_none() {
+        log_missing_texture(vfs, mat, tobj);
+    }
+    texture
+}
+
 /// Everything the GPU reads, flattened.
 #[derive(Default, Clone)]
 pub struct Flat {
@@ -245,6 +316,7 @@ pub fn material_info(vfs: &Vfs, path: &str) -> MaterialInfo {
     match Mat::load(vfs, file) {
         Ok(m) => material_info_of(&m, hex),
         Err(e) => {
+            log_unresolved_path(&format!(".mat {path} ({e:#})"));
             if std::env::var_os("WTS_VERBOSE").is_some() {
                 eprintln!("material {path}: {e:#}");
             }
@@ -259,12 +331,15 @@ pub fn material_info(vfs: &Vfs, path: &str) -> MaterialInfo {
             let is_road = lower.contains("/road/")
                 || lower.contains("asphalt")
                 || lower.contains("curb");
-            if is_ground || is_road {
+            let is_building = lower.contains("building") || lower.contains("/prefab/");
+            if is_ground || is_road || is_building {
                 let lin = |v: u32| ((v & 0xff) as f32 / 255.0).powf(2.2);
                 let fallback_tint = if is_road {
-                    [0.14, 0.14, 0.15]
+                    FALLBACK_ASPHALT
+                } else if is_building {
+                    FALLBACK_BUILDING
                 } else {
-                    [0.36, 0.29, 0.20]
+                    FALLBACK_DESERT_SAND
                 };
                 let tint = hex
                     .and_then(|h| u32::from_str_radix(h, 16).ok())
@@ -392,14 +467,25 @@ pub fn material_info_of(m: &Mat, hex: Option<&str>) -> MaterialInfo {
         || base_tex_l.contains("dirt")
         || base_tex_l.contains("grass")
         || base_tex_l.contains("shoulder");
+    let is_building_tex = base_tex_l.contains("building")
+        || base_tex_l.contains("/prefab/")
+        || m.effect.contains(".building");
     let raw_tint = [
         d[0] * color[0] * road_scale,
         d[1] * color[1] * road_scale,
         d[2] * color[2] * road_scale,
     ];
     let tint_max = raw_tint[0].max(raw_tint[1]).max(raw_tint[2]);
-    let tint = if (is_terrain_tex || is_asphalt_road) && (m.base_texture().is_none() || tint_max < 0.04) {
-        if is_asphalt_road { [0.14, 0.14, 0.15] } else { [0.36, 0.29, 0.20] }
+    let tint = if (is_terrain_tex || is_asphalt_road || is_building_tex)
+        && (m.base_texture().is_none() || tint_max < 0.04)
+    {
+        if is_asphalt_road {
+            FALLBACK_ASPHALT
+        } else if is_building_tex {
+            FALLBACK_BUILDING
+        } else {
+            FALLBACK_DESERT_SAND
+        }
     } else {
         raw_tint
     };
@@ -435,17 +521,51 @@ fn resolve(vfs: &Vfs, jobs: &Jobs, cache: &Cache, paths: &[String]) -> Vec<Mater
         if i.hidden {
             return MaterialDesc { hidden: true, tint: [1.0; 3], ..Default::default() };
         }
-        let texture = i.texture.as_deref().and_then(|t| cache.texture(vfs, t));
-        let layers = [0, 1].map(|l| i.layers[l].as_deref().and_then(|t| cache.texture(vfs, t)));
+        let texture = i
+            .texture
+            .as_deref()
+            .and_then(|t| cache_texture_checked(vfs, cache, p, t));
+        let layers = [0, 1].map(|l| {
+            i.layers[l]
+                .as_deref()
+                .and_then(|t| cache_texture_checked(vfs, cache, p, t))
+        });
         let kind = i.settled_kind(layers[0].is_some());
-        let nmap = i.nmap.as_deref().and_then(|t| cache.texture(vfs, t));
-        let height = i.height.as_deref().and_then(|t| cache.texture(vfs, t));
+        let nmap = i
+            .nmap
+            .as_deref()
+            .and_then(|t| cache_texture_checked(vfs, cache, p, t));
+        let height = i
+            .height
+            .as_deref()
+            .and_then(|t| cache_texture_checked(vfs, cache, p, t));
+        let mut tint = i.tint;
+        if texture.is_none() && tint.iter().all(|&c| c <= 0.001) {
+            let lower = format!("{} {}", p, i.texture.as_deref().unwrap_or("")).to_ascii_lowercase();
+            tint = if lower.contains("/road/")
+                || lower.contains("asphalt")
+                || lower.contains("curb")
+                || lower.contains("tarmac")
+            {
+                FALLBACK_ASPHALT
+            } else if lower.contains("/terrain/")
+                || lower.contains("desert")
+                || lower.contains("sand")
+                || lower.contains("dirt")
+                || lower.contains("grass")
+                || lower.contains("shoulder")
+            {
+                FALLBACK_DESERT_SAND
+            } else {
+                FALLBACK_BUILDING
+            };
+        }
         if std::env::var_os("WTS_MATDUMP").is_some() {
             let t = texture.as_ref().map(|t| format!("{}x{} {:?} srgb {}", t.width, t.height, t.format, t.srgb)).unwrap_or_else(|| "NONE".into());
-            eprintln!("mat {p} | tint {:?} | tex {:?} {t}", i.tint, i.texture);
+            eprintln!("mat {p} | tint {:?} | tex {:?} {t}", tint, i.texture);
             eprintln!("    kind {kind} layers {:?} add_ambient {} specular {:?} shininess {}", layers.iter().map(Option::is_some).collect::<Vec<_>>(), i.add_ambient, i.specular, i.shininess);
         }
-        MaterialDesc { flags: i.flags, tint: i.tint, texture, hidden: false, shading: Shading { kind, layers, nmap, nmap_uv: i.nmap_uv, height_k: if height.is_some() { i.height_k } else { 0.0 }, height, add_ambient: i.add_ambient, specular: i.specular, shininess: i.shininess, k: i.k } }
+        MaterialDesc { flags: i.flags, tint, texture, hidden: false, shading: Shading { kind, layers, nmap, nmap_uv: i.nmap_uv, height_k: if height.is_some() { i.height_k } else { 0.0 }, height, add_ambient: i.add_ambient, specular: i.specular, shininess: i.shininess, k: i.k } }
     })
 }
 
