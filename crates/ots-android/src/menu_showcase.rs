@@ -92,6 +92,33 @@ pub fn build_showroom_floor_scene() -> Scene {
     scene
 }
 
+/// Interactive 360-degree orbit camera for the dedicated 3D Vehicle Browser.
+pub fn showroom_camera_orbit(yaw_deg: f64, pitch_deg: f64, dist: f64) -> Camera {
+    let target = DVec3::new(0.0, 1.55, -1.6);
+    let clamped_pitch = pitch_deg.clamp(4.0, 48.0);
+    let clamped_dist = dist.clamp(6.5, 22.0);
+    let yaw_r = yaw_deg.to_radians();
+    let pitch_r = clamped_pitch.to_radians();
+    let h_dist = clamped_dist * pitch_r.cos();
+    let pos = DVec3::new(
+        target.x + yaw_r.sin() * h_dist,
+        target.y + clamped_dist * pitch_r.sin(),
+        target.z - yaw_r.cos() * h_dist,
+    );
+    let d = target - pos;
+    let horiz = (d.x * d.x + d.z * d.z).sqrt().max(1e-4);
+    let yaw = d.x.atan2(-d.z).to_degrees();
+    let pitch = (-d.y).atan2(horiz).to_degrees();
+    Camera {
+        position: pos.to_array(),
+        yaw,
+        pitch,
+        roll: 0.0,
+        fov_y: 44.0,
+        near: 0.25,
+    }
+}
+
 /// Dramatic close-up 3/4 hero camera framing the full truck in the left/center ~70% of the screen,
 /// cleanly clear of the right-side PLAYER / COMPANY panels and bottom dock.
 pub fn showroom_camera(orbit_deg: f64) -> Camera {
@@ -125,25 +152,25 @@ fn cam_pos_to_dvec(p: DVec3) -> DVec3 {
     p
 }
 
-/// Warm sunset dusk studio lighting matching the glowing orange-amber SCS desktop horizon.
+/// Warm studio showroom lighting so red paint, chrome grille, and dark slate floor read cleanly.
 pub fn showroom_daylight() -> Daylight {
     let az = 225.0f32.to_radians();
-    let el = 20.0f32.to_radians();
+    let el = 24.0f32.to_radians();
     let sun_dir = Vec3::new(az.sin() * el.cos(), el.sin(), -az.cos() * el.cos());
     Daylight {
         light_dir: sun_dir,
         sun_dir,
-        sun_color: [3.65, 2.50, 1.75],
-        sun_specular: [2.85, 1.95, 1.35],
-        ambient: [0.76, 0.68, 0.74],
-        fog: [0.28, 0.30, 0.40],
-        fog_sun: [0.95, 0.42, 0.16],
-        fog_curve: [32.0, 0.012, 0.0, 0.028],
+        sun_color: [3.95, 3.10, 2.35],
+        sun_specular: [3.10, 2.40, 1.80],
+        ambient: [0.92, 0.88, 0.94],
+        fog: [0.24, 0.27, 0.36],
+        fog_sun: [0.85, 0.52, 0.26],
+        fog_curve: [42.0, 0.008, 0.0, 0.018],
         night: 0.0,
         disc: [0.0, 0.0, 0.0],
-        sky_top: [0.16, 0.19, 0.30],
+        sky_top: [0.18, 0.22, 0.34],
         stars: 0.0,
-        sky_fog_density: 0.0018,
+        sky_fog_density: 0.0014,
         lamp_fill: [0.0; 3],
         grade: Grade::default(),
         tone: ToneCurve::build(0.0, 0.0),
@@ -213,6 +240,10 @@ struct MenuSession {
     renderer: Renderer,
     presenter: Option<wts_render::present::Presenter>,
     orbit_deg: f64,
+    interactive: bool,
+    cam_yaw_deg: f64,
+    cam_pitch_deg: f64,
+    cam_dist: f64,
 }
 
 #[unsafe(no_mangle)]
@@ -237,7 +268,7 @@ pub extern "C" fn ots_menu_start(
                 .to_string_lossy()
                 .to_string()
         };
-        let Ok(vfs) = Vfs::open(std::path::Path::new(gdir.as_ref())) else {
+        let Ok(vfs) = crate::open_vfs_resolved(gdir.as_ref()) else {
             return std::ptr::null_mut();
         };
         let Ok(mut cache) = Cache::new(std::path::Path::new(cdir.as_ref())) else {
@@ -264,9 +295,32 @@ pub extern "C" fn ots_menu_start(
             renderer,
             presenter,
             orbit_deg: 0.0,
+            interactive: false,
+            cam_yaw_deg: 42.0,
+            cam_pitch_deg: 12.0,
+            cam_dist: 12.0,
         })) as *mut std::ffi::c_void
     }));
     res.unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ots_menu_set_camera(
+    handle: *mut std::ffi::c_void,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    dist: f32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let s = unsafe { &mut *(handle as *mut MenuSession) };
+        s.interactive = true;
+        s.cam_yaw_deg = yaw_deg as f64;
+        s.cam_pitch_deg = (pitch_deg as f64).clamp(4.0, 48.0);
+        s.cam_dist = (dist as f64).clamp(6.5, 22.0);
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -276,11 +330,14 @@ pub extern "C" fn ots_menu_step(handle: *mut std::ffi::c_void, dt: f32) -> i32 {
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let s = unsafe { &mut *(handle as *mut MenuSession) };
-        let dt_c = dt.clamp(0.0, 0.1) as f64;
-        // Gentle slow showcase orbit around the front-left 3/4 view (±14 deg sway).
-        s.orbit_deg += dt_c * 3.5;
-        let sway = s.orbit_deg.to_radians().sin() * 14.0;
-        let cam = showroom_camera(sway);
+        let cam = if s.interactive {
+            showroom_camera_orbit(s.cam_yaw_deg, s.cam_pitch_deg, s.cam_dist)
+        } else {
+            let dt_c = dt.clamp(0.0, 0.1) as f64;
+            s.orbit_deg += dt_c * 3.5;
+            let sway = s.orbit_deg.to_radians().sin() * 14.0;
+            showroom_camera(sway)
+        };
         if s.renderer.render_submit(&cam).is_err() {
             return -2;
         }

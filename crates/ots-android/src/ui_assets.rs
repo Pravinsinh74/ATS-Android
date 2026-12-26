@@ -175,6 +175,161 @@ fn save_mat_or_tobj_png(vfs: &Vfs, path: &str, max_dim: u32, dest: &Path) -> Res
     Ok(tobj)
 }
 
+fn is_scenic_bg_candidate(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    if !(l.ends_with(".dds") || l.ends_with(".tobj") || l.ends_with(".mat")) {
+        return false;
+    }
+    let name = l.rsplit('/').next().unwrap_or(&l);
+    const BAD: &[&str] = &[
+        "logo", "corner", "icon", "ico_", "spin", "globe", "world_of_trucks",
+        "wotr", "arrow", "button", "btn", "cursor", "shadow", "mask", "border",
+        "frame", "map_radius", "progress", "checkbox", "slider", "font", "glyph",
+        "flag", "plate", "driver", "avatar", "skill", "star", "dot_", "slot",
+        "empty", "cross", "bar_", "bar1", "bar2", "gradient", "noise", "white",
+        "black", "blank", "alpha", "fade", "vignette", "dlc_", "hint", "steam",
+    ];
+    !BAD.iter().any(|b| name.contains(b))
+}
+
+fn decode_vfs_image_rgba(vfs: &Vfs, path: &str, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let l = path.to_ascii_lowercase();
+    let tex = if l.ends_with(".dds") {
+        let bytes = vfs.read(path).ok()?;
+        let mut t = wts_formats::texture::dds(&bytes).ok()?;
+        t.cap(max_dim);
+        t
+    } else {
+        let tobj = if l.ends_with(".tobj") {
+            path.to_string()
+        } else {
+            crate::ui_sii::resolve_mat_to_tobj(vfs, path)?
+        };
+        vfs.texture(&tobj, max_dim).ok()?
+    };
+    let rgba = decode_to_rgba(&tex)?;
+    Some((tex.width, tex.height, rgba))
+}
+
+/// Returns quality tier: `0` = reject (blank/tiny/transparent/portrait),
+/// `1` = acceptable fallback (`>=256x180`, `w>=h`), `2` = preferred scenic widescreen (`>=512`, `1.2..=2.5`).
+fn score_menu_backdrop(w: u32, h: u32, rgba: &[u8]) -> u8 {
+    if w < 256 || h < 180 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return 0;
+    }
+    let aspect = w as f32 / h as f32;
+    if aspect < 1.0 || aspect > 2.8 {
+        return 0;
+    }
+    let total_px = (w as usize) * (h as usize);
+    let step = (total_px / 512).max(1);
+    let mut sum_a = 0f64;
+    let mut sum_l = 0f64;
+    let mut sum_l2 = 0f64;
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < total_px {
+        let off = i * 4;
+        let r = rgba[off] as f64;
+        let g = rgba[off + 1] as f64;
+        let b = rgba[off + 2] as f64;
+        let a = rgba[off + 3] as f64;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        sum_a += a;
+        sum_l += luma;
+        sum_l2 += luma * luma;
+        n += 1;
+        i += step;
+    }
+    if n == 0 {
+        return 0;
+    }
+    let mean_a = sum_a / n as f64;
+    let mean_l = sum_l / n as f64;
+    let var_l = (sum_l2 / n as f64 - mean_l * mean_l).max(0.0);
+    // Reject transparent overlays, solid black/white cards, and flat gradient bars.
+    if mean_a < 210.0 || mean_l < 6.0 || var_l.sqrt() < 12.0 {
+        return 0;
+    }
+    if w >= 512 && w > h && (1.2..=2.5).contains(&aspect) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Enumerates `/material/ui/loading/`, `/material/ui/desktop/`, and `/material/ui/background/`
+/// inside the mounted ATS 1.32 archives, decodes the best scenic `.dds`/`.tobj`/`.mat` texture
+/// in Rust to raw RGBA8888 bytes, and returns `(width, height, rgba, vfs_path)`.
+pub fn load_menu_bg_rgba(game_dir: &str) -> Result<(u32, u32, Vec<u8>, String), String> {
+    let vfs = crate::open_vfs_resolved(game_dir)?;
+    load_menu_bg_rgba_from_vfs(&vfs)
+}
+
+pub(crate) fn load_menu_bg_rgba_from_vfs(vfs: &Vfs) -> Result<(u32, u32, Vec<u8>, String), String> {
+    // 1. Check common explicit ATS 1.32 loading/desktop backdrop paths first.
+    let explicit = [
+        "/material/ui/loading/loading_01.mat",
+        "/material/ui/loading/loading_02.mat",
+        "/material/ui/loading/loading_03.mat",
+        "/material/ui/loading/loading_01.tobj",
+        "/material/ui/loading/loading_02.tobj",
+        "/material/ui/loading/background.mat",
+        "/material/ui/background/default.mat",
+        "/material/ui/desktop/background.mat",
+        "/material/ui/desktop/bg.mat",
+    ];
+    let mut fallback: Option<(u32, u32, Vec<u8>, String)> = None;
+    for p in explicit {
+        if let Some((w, h, rgba)) = decode_vfs_image_rgba(vfs, p, 1280) {
+            let tier = score_menu_backdrop(w, h, &rgba);
+            if tier == 2 {
+                return Ok((w, h, rgba, p.to_string()));
+            } else if tier == 1 && fallback.is_none() {
+                fallback = Some((w, h, rgba, p.to_string()));
+            }
+        }
+    }
+
+    // 2. Recursively enumerate real ATS 1.32 background folders in VFS (no blind hardcoding).
+    let roots = [
+        "/material/ui/loading",
+        "/material/ui/desktop",
+        "/material/ui/background",
+        "/material/ui/title",
+        "/material/ui/intro",
+    ];
+    for root in roots {
+        let mut entries = collect_tree(vfs, root, 3, 400);
+        // Prefer .tobj, then .dds, then .mat (so direct textures decode fastest).
+        entries.sort_by_key(|p| {
+            let ext_pri = if p.ends_with(".tobj") {
+                0u8
+            } else if p.ends_with(".dds") {
+                1u8
+            } else {
+                2u8
+            };
+            (ext_pri, p.clone())
+        });
+        for p in entries {
+            if !is_scenic_bg_candidate(&p) {
+                continue;
+            }
+            if let Some((w, h, rgba)) = decode_vfs_image_rgba(vfs, &p, 1280) {
+                let tier = score_menu_backdrop(w, h, &rgba);
+                if tier == 2 {
+                    return Ok((w, h, rgba, p));
+                } else if tier == 1 && fallback.is_none() {
+                    fallback = Some((w, h, rgba, p));
+                }
+            }
+        }
+    }
+
+    fallback.ok_or_else(|| "no scenic ATS 1.32 backdrop texture found in /material/ui/{loading,desktop,background}".to_string())
+}
+
 /// Counts total UI elements across the ATS 1.32 desktop `.sii` file group.
 pub fn count_desktop_elements(vfs: &Vfs) -> usize {
     let desktop_files = [
@@ -200,7 +355,7 @@ pub fn count_desktop_elements(vfs: &Vfs) -> usize {
 /// Extracts authentic ATS 1.32 UI sprites and menu music discovered in `ats132_ui_fixture.zip`
 /// straight from `base.scs` / `core.scs` into `out_dir`, returning a `|`-separated manifest.
 pub fn extract_ats_ui_assets(game_dir: &str, out_dir: &str) -> String {
-    let Ok(vfs) = Vfs::open(Path::new(game_dir)) else {
+    let Ok(vfs) = crate::open_vfs_resolved(game_dir) else {
         return "ERROR|Vfs::open failed".to_string();
     };
     let out = Path::new(out_dir);
@@ -228,6 +383,7 @@ pub fn extract_ats_ui_assets(game_dir: &str, out_dir: &str) -> String {
         ("adviser_fuel", "/material/ui/adviser/fuel.mat", 128, "adviser_fuel.png"),
         ("adviser_bar", "/material/ui/adviser/bar_up1.mat", 256, "adviser_bar.png"),
         ("adviser_limit", "/material/ui/adviser/limit_sign.mat", 128, "adviser_limit.png"),
+        ("map_player", "/material/ui/map/player.mat", 128, "player_arrow.png"),
         // Legacy shared aliases (kept for compatibility with loading/adviser)
         ("ico_job", "/material/ui/adviser/ico_job.mat", 128, "ico_job.png"),
         ("ico_map", "/material/ui/adviser/ico_navigator.mat", 128, "ico_map.png"),
@@ -311,9 +467,20 @@ pub fn extract_ats_ui_assets(game_dir: &str, out_dir: &str) -> String {
         }
     }
 
-    // Tiled globe/loading wallpaper path permanently removed: Main Menu now uses the live
-    // 3D Vulkan desktop garage + active truck showcase (`menu_showcase.rs`).
-    let _ = std::fs::remove_file(out.join("loading_bg.png"));
+    // Extract a real scenic 2D ATS 1.32 background artwork for MainMenuActivity & WorldActivity loading screen.
+    match load_menu_bg_rgba_from_vfs(&vfs) {
+        Ok((bw, bh, brgba, bpath)) => {
+            let png = encode_png_rgba(bw, bh, &brgba);
+            if std::fs::write(out.join("menu_bg.png"), &png).is_ok() {
+                let _ = std::fs::write(out.join("loading_bg.png"), &png);
+                tex_decoded += 1;
+                manifest.push(format!("menu_bg={bpath} ({bw}x{bh})"));
+            }
+        }
+        Err(e) => {
+            manifest.push(format!("menu_bg_err={e}"));
+        }
+    }
 
     // Real ATS 1.32 desktop menu music from /sound/music/.
     let music_prefs = [
@@ -455,7 +622,7 @@ pub fn export_ats_ui_fixture(game_dir: &str, fallback_dir: &str) -> String {
     const MAX_PART_BYTES: usize = 7_300_000;
     const MAX_PART_ENTRIES: usize = 440;
 
-    let vfs = match Vfs::open(Path::new(game_dir)) {
+    let vfs = match crate::open_vfs_resolved(game_dir) {
         Ok(v) => v,
         Err(e) => return format!("ERROR|Vfs::open failed: {e:#}"),
     };
@@ -661,5 +828,31 @@ mod tests {
         let z = write_deflated_zip(&entries);
         assert_eq!(&z[..4], &[0x50, 0x4b, 0x03, 0x04]);
         assert!(z.len() < entries[0].1.len(), "expected Deflate compression to shrink text");
+    }
+
+    #[test]
+    fn scenic_bg_filter_allows_loading_art_and_rejects_logos_or_blank() {
+        assert!(is_scenic_bg_candidate("/material/ui/loading/loading_01.dds"));
+        assert!(is_scenic_bg_candidate("/material/ui/desktop/sunset.tobj"));
+        assert!(!is_scenic_bg_candidate("/material/ui/loading/logo.dds"));
+        assert!(!is_scenic_bg_candidate("/material/ui/loading/corner.tobj"));
+        assert!(!is_scenic_bg_candidate("/material/ui/loading/spinner.dds"));
+
+        // Flat grey image must be rejected (tier 0).
+        let flat = vec![128u8; 640 * 360 * 4];
+        assert_eq!(score_menu_backdrop(640, 360, &flat), 0);
+
+        // High-contrast opaque widescreen image must score tier 2.
+        let mut scenic = vec![255u8; 640 * 360 * 4];
+        for y in 0..360u32 {
+            for x in 0..640u32 {
+                let i = ((y * 640 + x) * 4) as usize;
+                scenic[i] = ((x * 220) / 640) as u8;
+                scenic[i + 1] = ((y * 180) / 360) as u8;
+                scenic[i + 2] = 60;
+                scenic[i + 3] = 255;
+            }
+        }
+        assert_eq!(score_menu_backdrop(640, 360, &scenic), 2);
     }
 }

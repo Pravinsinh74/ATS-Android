@@ -161,6 +161,10 @@ pub const MAT_NOCAST: u32 = 8192;
 pub const MAT_NO_SHADOW_FX: u32 = 16384;
 /// A detail-vegetation tuft (`eut2.leaves.instanced.detveg`): the vertex colour is the instance tint in rgb and the model's vertex red in alpha (spec yard-rows-14-17 11.1).
 pub const MAT_DETAIL: u32 = 32768;
+/// Fallback desert ground skirt: pushed behind terrain, roads, prefabs, and aprons in Reverse-Z depth.
+pub const MAT_SKIRT: u32 = 1 << 19;
+/// Terrain surface mesh: pushed slightly behind opaque asphalt roads/prefabs/aprons so roads always win depth.
+pub const MAT_TERRAIN: u32 = 1 << 20;
 /// Chunk slots (matches MAX_CHUNKS in common.glsl).
 pub const MAX_CHUNKS: u32 = 1024;
 pub const NO_TEXTURE: u32 = u32::MAX;

@@ -2,13 +2,28 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/ats_menu_fallback_bg">
+    android:background="@drawable/ats_menu_highway_bg">
 
-    <!-- Live 3D ATS Desktop Garage / Showroom + active truck showcase (Vulkan) -->
+    <!-- Full-screen 2D ATS 1.32 scenic background artwork decoded from base.scs (bundled desert highway fallback before base.scs is mounted) -->
+    <ImageView
+        android:id="@+id/menuBgImage"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="centerCrop"
+        android:src="@drawable/ats_menu_highway_bg" />
+
+    <!-- Subtle dark vignette so ATS desktop panels and text stay crisp and legible -->
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#660C0E11" />
+
+    <!-- Legacy SurfaceView kept hidden to preserve view ID references without running 3D void showcase -->
     <SurfaceView
         android:id="@+id/menuSurface"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="match_parent"
+        android:visibility="gone" />
 
     <!-- Real ATS 1440x900 desktop composition root (populated from parsed .sii coords in MainMenuActivity) -->
     <FrameLayout
@@ -24,7 +39,7 @@
         android:background="#B80C0E11"
         android:clickable="true"
         android:focusable="true"
-        android:padding="20dp"
+        android:padding="12dp"
         android:visibility="gone">
 
         <LinearLayout
@@ -36,11 +51,11 @@
             <!-- Flat dark SCS header bar -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
+                android:layout_height="40dp"
                 android:background="#E61B1F24"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="16dp">
+                android:paddingHorizontal="14dp">
 
                 <TextView
                     android:id="@+id/drawerTitle"
@@ -51,19 +66,19 @@
                     android:letterSpacing="0.08"
                     android:text="OPTIONS"
                     android:textColor="#F0F2F5"
-                    android:textSize="14sp"
+                    android:textSize="13.5sp"
                     android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnDrawerClose"
-                    android:layout_width="76dp"
-                    android:layout_height="30dp"
+                    android:layout_width="74dp"
+                    android:layout_height="28dp"
                     android:background="@drawable/ats_btn_glass"
                     android:fontFamily="sans-serif-medium"
                     android:padding="0dp"
                     android:text="BACK"
                     android:textColor="#E6E9EE"
-                    android:textSize="11sp" />
+                    android:textSize="10.5sp" />
             </LinearLayout>
 
             <View
@@ -82,8 +97,18 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:padding="14dp" />
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="8dp" />
             </ScrollView>
+
+            <!-- Dedicated non-clipped bottom footer bar -->
+            <LinearLayout
+                android:id="@+id/drawerFooter"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#F014171A"
+                android:orientation="vertical"
+                android:visibility="gone" />
         </LinearLayout>
     </FrameLayout>
 

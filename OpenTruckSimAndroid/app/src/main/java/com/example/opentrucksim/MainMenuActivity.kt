@@ -41,6 +41,7 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var drawerOverlay: View
     private lateinit var drawerTitle: TextView
     private lateinit var drawerBody: LinearLayout
+    private lateinit var drawerFooter: LinearLayout
 
     private var menuMusic: MediaPlayer? = null
     private var splashSkipped = false
@@ -75,8 +76,13 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
         drawerOverlay = findViewById(R.id.drawerOverlay)
         drawerTitle = findViewById(R.id.drawerTitle)
         drawerBody = findViewById(R.id.drawerBody)
+        drawerFooter = findViewById(R.id.drawerFooter)
 
-        findViewById<Button>(R.id.btnDrawerClose).setOnClickListener { drawerOverlay.visibility = View.GONE }
+        findViewById<Button>(R.id.btnDrawerClose).setOnClickListener {
+            drawerFooter.removeAllViews()
+            drawerFooter.visibility = View.GONE
+            drawerOverlay.visibility = View.GONE
+        }
         splashOverlay.setOnClickListener { dismissSplash() }
 
         desktopUiRoot.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
@@ -102,41 +108,63 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
         stopMenuShowcase()
     }
 
-    private fun startMenuShowcase(holder: SurfaceHolder) {
+    @Volatile private var menuBgLoadedFromScs: Boolean = false
+    @Volatile private var menuBgLoading: Boolean = false
+
+    private fun loadMenuBackdrop() {
+        val iv = findViewById<ImageView>(R.id.menuBgImage) ?: return
+        if (menuBgLoadedFromScs) return
         val dir = prefs.gameDir.trim()
-        if (dir.isEmpty() || showcaseRunning || surfaceWidth <= 0 || surfaceHeight <= 0) return
-        showcaseRunning = true
-        val w = surfaceWidth
-        val h = surfaceHeight
-        val truckId = prefs.selectedTruck
-        val cacheDir = File(cacheDir, "ots_menu_cache").apply { mkdirs() }.absolutePath
-        val surface = holder.surface
-        showcaseThread = Thread {
-            var handle = 0L
-            try {
-                handle = bridge.nativeMenuStart(dir, cacheDir, truckId, surface, w, h)
-                var lastNs = System.nanoTime()
-                while (showcaseRunning && handle != 0L) {
-                    val now = System.nanoTime()
-                    val dt = ((now - lastNs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.1f)
-                    lastNs = now
-                    val rc = bridge.nativeMenuStep(handle, dt)
-                    if (rc != 0) break
-                    try {
-                        Thread.sleep(24)
-                    } catch (_: InterruptedException) {
-                        break
+        if (dir.isNotEmpty() && !menuBgLoading) {
+            menuBgLoading = true
+            worker.execute {
+                val packed = runCatching { bridge.nativeLoadMenuBgRgba(dir) }.getOrNull()
+                if (packed != null && packed.size >= 12) {
+                    val bb = java.nio.ByteBuffer.wrap(packed).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    val w = bb.int
+                    val h = bb.int
+                    val expected = w.toLong() * h.toLong() * 4L
+                    if (w in 1..2048 && h in 1..2048 && expected > 0L && (packed.size - 8).toLong() >= expected) {
+                        val bmp = runCatching {
+                            val b = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                            b.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(packed, 8, expected.toInt()))
+                            b
+                        }.getOrNull()
+                        if (bmp != null) {
+                            menuBgLoadedFromScs = true
+                            runOnUiThread {
+                                iv.scaleType = ImageView.ScaleType.CENTER_CROP
+                                iv.setImageBitmap(bmp)
+                            }
+                            menuBgLoading = false
+                            return@execute
+                        }
                     }
                 }
-            } finally {
-                if (handle != 0L) {
-                    bridge.nativeMenuStop(handle)
+                val bg = listOf("menu_bg.png", "loading_bg.png")
+                    .map { File(uiDir, it) }
+                    .firstOrNull { it.exists() }
+                if (bg != null) {
+                    val bmp = BitmapFactory.decodeFile(bg.absolutePath)
+                    if (bmp != null) {
+                        menuBgLoadedFromScs = true
+                        runOnUiThread {
+                            iv.scaleType = ImageView.ScaleType.CENTER_CROP
+                            iv.setImageBitmap(bmp)
+                        }
+                    }
                 }
+                menuBgLoading = false
             }
-        }.apply {
-            name = "ots-menu-showcase"
-            start()
+        } else if (!menuBgLoadedFromScs) {
+            iv.scaleType = ImageView.ScaleType.CENTER_CROP
+            iv.setImageResource(R.drawable.ats_menu_highway_bg)
         }
+    }
+
+    private fun startMenuShowcase(holder: SurfaceHolder) {
+        // 3D empty-void truck showcase replaced by authentic 2D ATS scenic artwork (menuBgImage).
+        loadMenuBackdrop()
     }
 
     private fun stopMenuShowcase() {
@@ -152,8 +180,34 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private var storagePromptShown: Boolean = false
+
+    private fun checkStorageAndAutoFind() {
+        if (prefs.gameDir.trim().isNotEmpty()) return
+        if (!AtsUiKit.hasAllFilesAccess()) {
+            if (!storagePromptShown) {
+                storagePromptShown = true
+                AtsUiKit.showStorageAccessModal(this)
+            }
+            return
+        }
+        val found = AtsUiKit.autoFindBaseScsDir()
+        if (found != null) {
+            prefs.gameDir = found
+            Toast.makeText(this, "Found ATS archives:\n$found", Toast.LENGTH_SHORT).show()
+            extractRealAtsAssets()
+            refreshHeader()
+            stopMenuShowcase()
+            if (menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
+                startMenuShowcase(menuSurface.holder)
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        checkStorageAndAutoFind()
+        loadMenuBackdrop()
         refreshHeader()
         if (menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
             startMenuShowcase(menuSurface.holder)
@@ -218,10 +272,6 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             setColor(Color.rgb(235, 245, 220))
             setStroke(16, Color.rgb(135, 195, 58))
         }
-    }
-
-    private fun soon(name: String) {
-        Toast.makeText(this, "$name (coming soon)", Toast.LENGTH_SHORT).show()
     }
 
     /**
@@ -407,13 +457,13 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 })
             })
             val grid = listOf(
-                Triple("Progress\nHistory", "ico_progress.png" to "ico_job.png") { soon("Progress History") },
-                Triple("Skills", "ico_skills.png" to "ico_cargo.png") { soon("Skills") },
+                Triple("Progress\nHistory", "ico_progress.png" to "ico_job.png") { openProgressDrawer() },
+                Triple("Skills", "ico_skills.png" to "ico_cargo.png") { openSkillsDrawer() },
                 Triple("Truck\nDealers", "ico_tdealer.png" to "ico_truck.png") { openTrucksDrawer() },
-                Triple("Trailer\nDealer", "ico_trdealer.png" to "ico_trailer.png") { soon("Trailer Dealer") },
-                Triple("Truck\nUpgrades", "ico_tupgrade.png" to "ico_options.png") { soon("Truck Upgrades") },
-                Triple("Trailer\nUpgrades", "ico_trupgrade.png" to "ico_cargo.png") { soon("Trailer Upgrades") },
-                Triple("Cabin\nAdjustments", "ico_cabin.png" to "ico_map.png") { soon("Cabin Adjustments") },
+                Triple("Trailer\nDealer", "ico_trdealer.png" to "ico_trailer.png") { openTrailerDealerDrawer() },
+                Triple("Truck\nUpgrades", "ico_tupgrade.png" to "ico_options.png") { openTruckUpgradesDrawer() },
+                Triple("Trailer\nUpgrades", "ico_trupgrade.png" to "ico_cargo.png") { openTrailerUpgradesDrawer() },
+                Triple("Cabin\nAdjustments", "ico_cabin.png" to "ico_map.png") { openCabinAdjustDrawer() },
                 Triple("Diagnostics", "ico_diag.png" to "ico_options.png") { openOptionsDrawer() }
             )
             for (rowIdx in 0..1) {
@@ -485,11 +535,11 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             addView(statsRow)
             val grid = listOf(
                 Triple("Truck\nManager", "ico_truckmgr.png" to "ico_truck.png") { openTrucksDrawer() },
-                Triple("Trailer\nManager", "ico_trailermgr.png" to "ico_trailer.png") { soon("Trailer Manager") },
-                Triple("Driver\nManager", "ico_drivermgr.png" to "ico_job.png") { soon("Driver Manager") },
-                Triple("Garage\nManager", "ico_garagemgr.png" to "ico_map.png") { soon("Garage Manager") },
-                Triple("Bank", "ico_bank.png" to "ico_cargo.png") { soon("Bank") },
-                Triple("Recruitment\nAgency", "ico_recruit.png" to "ico_options.png") { soon("Recruitment Agency") }
+                Triple("Trailer\nManager", "ico_trailermgr.png" to "ico_trailer.png") { openTrailerManagerDrawer() },
+                Triple("Driver\nManager", "ico_drivermgr.png" to "ico_job.png") { openDriverManagerDrawer() },
+                Triple("Garage\nManager", "ico_garagemgr.png" to "ico_map.png") { openGarageManagerDrawer() },
+                Triple("Bank", "ico_bank.png" to "ico_cargo.png") { openBankDrawer() },
+                Triple("Recruitment\nAgency", "ico_recruit.png" to "ico_options.png") { openRecruitmentDrawer() }
             )
             for (rowIdx in 0..1) {
                 addView(LinearLayout(context).apply {
@@ -510,43 +560,28 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         place(cCard, 1086f, 1424f, 428f, 14f)
 
-        // 4. Bottom-left true 1:1 circular DRIVE button using real decoded base.scs drive_1.png
-        val driveSize = (128f * sx.coerceAtMost(sy)).roundToInt().coerceAtLeast(64)
-        val driveBmp = loadSingleIconBitmap("drive_1.png")
-        val driveContainer = android.widget.FrameLayout(this).apply {
+        // 4. Bottom-left authentic PC ATS labeled "DRIVE" button (amber/gold accent, TextView avoids Button padding clipping)
+        val driveW = (168f * sx).roundToInt().coerceAtLeast(124)
+        val driveH = (58f * sy).roundToInt().coerceAtLeast(44)
+        val driveBtn = TextView(this).apply {
+            text = "DRIVE"
+            gravity = android.view.Gravity.CENTER
+            includeFontPadding = false
+            setPadding(0, 0, 0, 0)
+            setTextColor(Color.parseColor("#0E1012"))
+            textSize = 16f
+            letterSpacing = 0.14f
+            typeface = android.graphics.Typeface.create("sans-serif-black", android.graphics.Typeface.BOLD)
+            setBackgroundResource(R.drawable.ats_btn_amber)
             isClickable = true
             isFocusable = true
-            setOnClickListener {
-                stopMenuShowcase()
-                launchDrive()
-            }
-            if (driveBmp != null) {
-                addView(ImageView(context).apply {
-                    setImageBitmap(driveBmp)
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }, android.widget.FrameLayout.LayoutParams(
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                ))
-            } else {
-                background = scsDriveCircleDrawable()
-                addView(TextView(context).apply {
-                    text = "DRIVE"
-                    gravity = android.view.Gravity.CENTER
-                    setTextColor(Color.rgb(22, 30, 18))
-                    textSize = 11f
-                    typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
-                }, android.widget.FrameLayout.LayoutParams(
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                ))
-            }
+            setOnClickListener { launchDrive() }
         }
-        val driveLp = android.widget.FrameLayout.LayoutParams(driveSize, driveSize).apply {
+        val driveLp = android.widget.FrameLayout.LayoutParams(driveW, driveH).apply {
             leftMargin = (20f * sx).roundToInt()
-            topMargin = ((900f - 14f) * sy - driveSize).roundToInt()
+            topMargin = ((900f - 18f) * sy - driveH).roundToInt()
         }
-        desktopUiRoot.addView(driveContainer, driveLp)
+        desktopUiRoot.addView(driveBtn, driveLp)
 
         // 5. Bottom-center 10-icon translucent dark dock in 2 groups of 5 (all unique icons)
         val dockIconPx = (46f * sy).roundToInt().coerceAtLeast(32)
@@ -558,15 +593,15 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val g1 = listOf(
                 Triple("Job\nMarket", "ico_job_market.png" to "ico_job.png") { openJobsDrawer() },
                 Triple("World\nMap", "ico_world_map.png" to "ico_map.png") { openCitiesDrawer() },
-                Triple("Radio", "ico_radio.png" to "ico_options.png") { soon("Radio") },
-                Triple("E-mail", "ico_email.png" to "ico_job.png") { soon("E-mail") },
-                Triple("Photo\nStudio", "ico_photo.png" to "ico_options.png") { soon("Photo Studio") }
+                Triple("Radio", "ico_radio.png" to "ico_options.png") { openRadioDrawer() },
+                Triple("E-mail", "ico_email.png" to "ico_job.png") { openEmailDrawer() },
+                Triple("Photo\nStudio", "ico_photo.png" to "ico_options.png") { openPhotoStudioDrawer() }
             )
             val g2 = listOf(
-                Triple("Vehicle\nBrowser", "ico_browser.png" to "ico_truck.png") { openTrucksDrawer() },
-                Triple("Save &\nLoad", "ico_saveload.png" to "ico_cargo.png") { soon("Save & Load") },
+                Triple("Vehicle\nBrowser", "ico_browser.png" to "ico_truck.png") { openVehicleBrowser() },
+                Triple("Save &\nLoad", "ico_saveload.png" to "ico_cargo.png") { openSaveLoadDrawer() },
                 Triple("Options", "ico_dock_opts.png" to "ico_options.png") { openOptionsDrawer() },
-                Triple("Profiles", "ico_profiles.png" to "ico_job.png") { soon("Profiles") },
+                Triple("Profiles", "ico_profiles.png" to "ico_job.png") { openProfilesDrawer() },
                 Triple("Quit", "ico_quit.png" to "ico_exit.png") {
                     stopMenuShowcase()
                     finishAffinity()
@@ -695,7 +730,23 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun showDrawer(title: String) {
         drawerTitle.text = title
         drawerBody.removeAllViews()
+        drawerFooter.removeAllViews()
+        drawerFooter.visibility = View.GONE
         drawerOverlay.visibility = View.VISIBLE
+    }
+
+    private fun closeDrawer() {
+        drawerFooter.removeAllViews()
+        drawerFooter.visibility = View.GONE
+        drawerOverlay.visibility = View.GONE
+    }
+
+    private fun openVehicleBrowser(truckId: String = prefs.selectedTruck) {
+        closeDrawer()
+        val intent = Intent(this, VehicleBrowserActivity::class.java).apply {
+            putExtra(VehicleBrowserActivity.EXTRA_TRUCK_ID, truckId)
+        }
+        startActivity(intent)
     }
 
     private fun addDrawerRow(label: String, sub: String? = null, onClick: () -> Unit) {
@@ -720,17 +771,21 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     drawerBody,
                     items,
                     prefs.selectedTruck,
-                    prefs.selectedCity,
+                    prefs.homeGarage,
                     onSelectTruck = { id ->
                         prefs.selectedTruck = id
                         refreshHeader()
-                        drawerOverlay.visibility = View.GONE
-                        stopMenuShowcase()
-                        if (menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
-                            startMenuShowcase(menuSurface.holder)
-                        }
+                        closeDrawer()
+                        launchDrive()
                     },
-                    onBack = { drawerOverlay.visibility = View.GONE },
+                    onBack = { closeDrawer() },
+                    footer = drawerFooter,
+                    onRelocate = { id ->
+                        prefs.selectedTruck = id
+                        refreshHeader()
+                        openCitiesDrawer()
+                    },
+                    onOpenShowroom = { id -> openVehicleBrowser(id) },
                 )
             }
         }
@@ -742,8 +797,8 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
         addDrawerRow("Scanning verified ATS 1.32 cities...") {}
         worker.execute {
             val raw = bridge.nativeListCities(dir)
-            val names = raw.lines()
-                .mapNotNull { it.split("|").firstOrNull()?.takeIf { n -> n.isNotBlank() } }
+            val points = AtsUiKit.parseCityPoints(raw)
+            val names = points.map { it.name }
             runOnUiThread {
                 drawerTitle.text = "WORLD MAP  (${names.size} CITIES)"
                 AtsUiKit.buildWorldMapPanel(
@@ -754,10 +809,12 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     onFastTravel = { n ->
                         prefs.selectedCity = n
                         refreshHeader()
-                        drawerOverlay.visibility = View.GONE
+                        closeDrawer()
                         launchDrive()
                     },
-                    onBack = { drawerOverlay.visibility = View.GONE },
+                    onBack = { closeDrawer() },
+                    footer = drawerFooter,
+                    cityPoints = points,
                 )
             }
         }
@@ -781,10 +838,11 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     jobs,
                     includeFreeRoam = false,
                     onTakeJob = { idx ->
-                        drawerOverlay.visibility = View.GONE
+                        closeDrawer()
                         launchDrive(jobIdx = idx)
                     },
-                    onBack = { drawerOverlay.visibility = View.GONE },
+                    onBack = { closeDrawer() },
+                    footer = drawerFooter,
                 )
             }
         }
@@ -797,22 +855,222 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             drawerBody,
             prefs,
             onApply = { refreshHeader() },
-            onClose = { drawerOverlay.visibility = View.GONE },
+            onClose = { closeDrawer() },
+            footer = drawerFooter,
             onCopyReport = {
                 val clip = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.15.0")
-                val summary = "OpenATS $ver | truck=${prefs.selectedTruck} | city=${prefs.selectedCity} | dir=${prefs.gameDir}"
+                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.21.0")
+                val extra = if (prefs.lastGfxReport.isNotBlank()) "\n${prefs.lastGfxReport}" else ""
+                val summary = "OpenATS $ver | preset=${prefs.presetLabel()} | truck=${prefs.selectedTruck} | city=${prefs.selectedCity} | dir=${prefs.gameDir}$extra"
                 clip.setPrimaryClip(android.content.ClipData.newPlainText("ATS Report", summary))
                 Toast.makeText(this, "Copied report to clipboard", Toast.LENGTH_SHORT).show()
             },
             onOpenDiagnostics = {
-                drawerOverlay.visibility = View.GONE
+                closeDrawer()
                 startActivity(Intent(this, MainActivity::class.java))
             },
             onAudioChanged = {
                 if (prefs.audioMuted) stopMenuMusic() else startMenuMusic()
                 menuMusic?.setVolume(0.35f * prefs.engineVolume, 0.35f * prefs.engineVolume)
             },
+            onGameDirChanged = { newDir ->
+                Toast.makeText(this, "Archive folder set:\n$newDir", Toast.LENGTH_SHORT).show()
+                extractRealAtsAssets()
+                refreshHeader()
+                stopMenuShowcase()
+                if (menuSurface.holder.surface.isValid && surfaceWidth > 0 && surfaceHeight > 0) {
+                    startMenuShowcase(menuSurface.holder)
+                }
+            },
+            onTitleChanged = { drawerTitle.text = it },
+        )
+    }
+
+    private fun openCabinAdjustDrawer() {
+        showDrawer("CABIN ADJUSTMENTS")
+        AtsUiKit.buildCabinAdjustPanel(this, drawerBody, drawerFooter, prefs) {
+            Toast.makeText(this, "Cabin settings saved", Toast.LENGTH_SHORT).show()
+            closeDrawer()
+        }
+    }
+
+    private fun openTruckUpgradesDrawer() {
+        showDrawer("TRUCK UPGRADES")
+        AtsUiKit.buildTruckUpgradesPanel(this, drawerBody, drawerFooter, prefs) {
+            refreshHeader()
+            Toast.makeText(this, "Truck configuration saved", Toast.LENGTH_SHORT).show()
+            closeDrawer()
+        }
+    }
+
+    private fun openRadioDrawer() {
+        showDrawer("RADIO & AUDIO")
+        AtsUiKit.buildRadioPanel(this, drawerBody, drawerFooter, prefs, onAudioChanged = {
+            if (prefs.audioMuted) stopMenuMusic() else startMenuMusic()
+        }) { closeDrawer() }
+    }
+
+    private fun openBankDrawer() {
+        showDrawer("BANK")
+        AtsUiKit.buildBankPanel(this, drawerBody, drawerFooter, prefs, onChanged = { refreshHeader() }) {
+            closeDrawer()
+        }
+    }
+
+    private fun openSaveLoadDrawer() {
+        showDrawer("SAVE & LOAD")
+        AtsUiKit.buildSaveLoadPanel(this, drawerBody, drawerFooter, prefs, onChanged = { refreshHeader() }) {
+            closeDrawer()
+        }
+    }
+
+    private fun openProfilesDrawer() {
+        showDrawer("PROFILES")
+        AtsUiKit.buildProfilesPanel(this, drawerBody, drawerFooter, prefs, onChanged = { refreshHeader() }) {
+            closeDrawer()
+        }
+    }
+
+    private fun openProgressDrawer() {
+        showDrawer("PROGRESS HISTORY")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Driver Profile", "Active company owner", prefs.profileName),
+                Triple("Completed Deliveries", "Quick jobs & freight", "${prefs.deliveriesCount} jobs"),
+                Triple("Total Distance", "Logged highway miles", "${prefs.totalMiles} mi"),
+                Triple("Current Balance", "Cash on hand", "\$${prefs.balanceUsd}"),
+                Triple("Active Rig", "Assigned truck", prefs.selectedTruck.replace('_', ' ').uppercase()),
+            ),
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openSkillsDrawer() {
+        showDrawer("SKILLS")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("ADR / Hazmat", "Class 1–6 dangerous cargo unlocked", "LVL 3"),
+                Triple("Long Distance", "Cross-state interstate routes", "LVL 4"),
+                Triple("High Value Cargo", "Bonus payout on fragile/machinery", "LVL 2"),
+                Triple("Fragile Cargo", "Careful braking & cornering bonus", "LVL 2"),
+                Triple("Just-in-Time Delivery", "Urgent dispatch contracts", "LVL 3"),
+                Triple("Eco-Driving", "Fuel efficiency optimization", "LVL 2"),
+            ),
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openTrailerDealerDrawer() {
+        showDrawer("TRAILER DEALER")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("53' Dry Van", "Standard enclosed box trailer", "\$32,500"),
+                Triple("53' Reefer", "Refrigerated food & produce", "\$44,000"),
+                Triple("Chemical Tanker", "Industrial & acid tanker", "\$56,500"),
+                Triple("48' Flatbed", "Steel coils, lumber & pipes", "\$29,800"),
+            ),
+            secondaryText = "TAKE JOB",
+            onSecondary = { openJobsDrawer() },
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openTrailerUpgradesDrawer() {
+        showDrawer("TRAILER UPGRADES")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Chassis Configuration", "Tandem slide axle layout", "STANDARD"),
+                Triple("Body Finish", "Matches active paint preset", prefs.truckPaint.uppercase()),
+                Triple("Lighting Package", "LED marker & rear brake strip", "INSTALLED"),
+                Triple("Wheel Set", "Polished aluminum 22.5\"", "INSTALLED"),
+            ),
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openTrailerManagerDrawer() {
+        showDrawer("TRAILER MANAGER")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Owned Acid Tanker", "Parked at ${prefs.homeGarage.replace('_', ' ').uppercase()}", "READY"),
+                Triple("Active Load", "Use Job Market to dispatch", prefs.activeJobLabel.ifBlank { "FREE ROAM" }),
+            ),
+            secondaryText = "JOB MARKET",
+            onSecondary = { openJobsDrawer() },
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openDriverManagerDrawer() {
+        showDrawer("DRIVER MANAGER")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple(prefs.profileName, "Owner-Operator • ${prefs.selectedTruck.replace('_', ' ').uppercase()}", "ACTIVE"),
+                Triple("AI Drivers", "Recruit more drivers at Recruitment Agency", "0 HIRED"),
+            ),
+            secondaryText = "RECRUITMENT",
+            onSecondary = { openRecruitmentDrawer() },
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openGarageManagerDrawer() {
+        showDrawer("GARAGE MANAGER")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Home Garage: ${prefs.homeGarage.replace('_', ' ').uppercase()}", "1/3 bays occupied • Fuel & rest available", "OWNED"),
+                Triple("Current City: ${prefs.selectedCity.ifBlank { "nogales" }.replace('_', ' ').uppercase()}", "Tap World Map to relocate or fast travel", "ACTIVE"),
+            ),
+            secondaryText = "WORLD MAP",
+            onSecondary = { openCitiesDrawer() },
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openRecruitmentDrawer() {
+        showDrawer("RECRUITMENT AGENCY")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Alex M.", "Rating 3.3 • Long Distance 2, ADR 1", "\$1,500"),
+                Triple("Jordan R.", "Rating 2.8 • High Value 1, Eco 2", "\$1,500"),
+                Triple("Samira K.", "Rating 4.1 • Just-in-Time 2, Fragile 2", "\$1,500"),
+            ),
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openEmailDrawer() {
+        showDrawer("E-MAIL")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Welcome to Open ATS Corp", "Your Kenworth rig is fueled and ready in ${prefs.homeGarage.replace('_', ' ').uppercase()}.", "TODAY"),
+                Triple("Dispatch Notice", "New Quick Jobs are available on the Job Market across CA, NV, AZ & NM.", "NEW"),
+                Triple("Bank Statement", "Balance: \$${prefs.balanceUsd} • Outstanding loan: \$${prefs.loanUsd}.", "INFO"),
+            ),
+            onPrimary = { closeDrawer() },
+        )
+    }
+
+    private fun openPhotoStudioDrawer() {
+        showDrawer("PHOTO STUDIO")
+        AtsUiKit.buildSimpleInfoPanel(
+            this, drawerBody, drawerFooter,
+            listOf(
+                Triple("Interactive 3D Showroom", "Orbit 360° around W900, T680, 389 & 579 in full screen.", "OPEN"),
+                Triple("Free Camera Mode", "While driving, tap camera button to switch to FREE cam.", "TIP"),
+            ),
+            secondaryText = "OPEN 3D VIEW",
+            onSecondary = { openVehicleBrowser() },
+            onPrimary = { closeDrawer() },
         )
     }
 

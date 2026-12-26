@@ -499,6 +499,31 @@ pub(crate) fn outline_ground(outline: &[(DVec3, DVec3)], size: f64, sec: Section
     let nrm = grid_normals(&pts, along, across, quads, stored);
     // One value per vertex on painted grids, one per cell otherwise.
     paint_cells(&pts, &nrm, along, across, quads, stored, mats, first, out);
+    // Seal any seam or trench between prefab sidewalks/curbs and node terrain by tucking
+    // a 0.75 m flush bridge strip inward under the prefab outline at height 0.
+    let batch = out.batches.entry(first.to_string()).or_default();
+    batch.col.resize(batch.pos.len(), [128; 4]);
+    let base = batch.pos.len() as u32;
+    for (p, n) in outline {
+        let w_in = *p - *n * 0.75;
+        let w_out = *p;
+        for w in [w_in, w_out] {
+            batch.pos.push((w - out.anchor).as_vec3().to_array());
+            batch.nrm.push(DVec3::Y.as_vec3().to_array());
+            batch.uv.push(ground_uv(out.anchor, w));
+            batch.col.push(crate::terrain::with_grey([128, 128, 128, 0], w.x, w.z));
+        }
+    }
+    for r in 0..along {
+        let v = base + (r as u32) * 2;
+        let quad = [
+            DVec3::from(Vec3::from(batch.pos[v as usize]).as_dvec3()),
+            DVec3::from(Vec3::from(batch.pos[(v + 1) as usize]).as_dvec3()),
+            DVec3::from(Vec3::from(batch.pos[(v + 2) as usize]).as_dvec3()),
+            DVec3::from(Vec3::from(batch.pos[(v + 3) as usize]).as_dvec3()),
+        ];
+        batch.idx.extend(crate::terrain::quad_indices(quad).map(|i| v + i));
+    }
 }
 
 /// `corner0`, `corner1`, ...: a prefab definition's lists of the corner models
@@ -609,12 +634,12 @@ fn prefab_corners(vfs: &Vfs, jobs: &Jobs, defs: &WorldDefs, corner_defs: &BTreeM
             // that side faces away from the prefab's own road).
             let world: Vec<DVec3> = points.iter().map(|p| at + rot * Vec3::from(p.position).as_dvec3()).collect();
             let line: Vec<(DVec3, DVec3)> = (0..world.len()).map(|j| (world[j], outline_away(&world, j, rot * Vec3::from(points[j].normal).as_dvec3()))).collect();
-            let mats: Vec<String> = quads.materials.iter().map(|m| terrain_mat(defs, &m.material.to_string())).collect();
+            let mut mats: Vec<String> = quads.materials.iter().map(|m| terrain_mat(defs, &m.material.to_string())).collect();
+            if mats.is_empty() {
+                mats.push(crate::build::NOTFOUND.to_string());
+            }
             // Plain paths: the corner tints go into the vertex colour (`terrain::drawn_cell_paint`).
             let (profile, coef) = w.p.nodes.get(i).map_or((None, 1.0), |n| (terrain_profile(defs, &n.terrain_profile.to_string()), n.terrain_profile_coef));
-            if profile.is_none() {
-                return;
-            }
             let mut built = Built::new(crate::build::MeshClass::Sidewalk, line[0].0);
             outline_ground(&line, size, Section { profile: profile.as_ref(), coef, from: None }, quads, first_node, &mats, &mut built);
             if !built.is_empty() {
@@ -727,12 +752,12 @@ fn prefab_corners(vfs: &Vfs, jobs: &Jobs, defs: &WorldDefs, corner_defs: &BTreeM
             if size <= 0.1 {
                 continue;
             }
-            let mats: Vec<String> = quads.materials.iter().map(|m| terrain_mat(defs, &m.material.to_string())).collect();
+            let mut mats: Vec<String> = quads.materials.iter().map(|m| terrain_mat(defs, &m.material.to_string())).collect();
+            if mats.is_empty() {
+                mats.push(crate::build::NOTFOUND.to_string());
+            }
             // Plain paths: the corner tints go into the vertex colour (`terrain::drawn_cell_paint`).
             let (profile, coef) = w.p.nodes.get(i).map_or((None, 1.0), |n| (terrain_profile(defs, &n.terrain_profile.to_string()), n.terrain_profile_coef));
-            if profile.is_none() {
-                continue;
-            }
             // Spec item-collision-and-curves 8 (overnight answer): a node with a corner model starts its ground's first
             // column on the corner descriptor's own node-0 terrain outline for the shown variant, placed with the corner's
             // transform, row k on point k; the prefab's outline is not used. Taken when the stored grid has one row per

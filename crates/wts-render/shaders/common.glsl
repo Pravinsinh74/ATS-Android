@@ -50,6 +50,8 @@ const uint MAT_MULT = 2048u; // the `mult` blend flavor: the layer multiplies wh
 const uint MAT_PAINTMASK = 65536u; // truck paint with a mask sheet in the second layer (m.z); colours packed in n.z (red), n.w (green), k.w (blue), see unpack_paint
 const uint MAT_AIRBRUSH = 131072u; // with MAT_PAINTMASK: airbrush flavor (mask rgb is the colour, mask alpha the weight)
 const uint MAT_ALTUV = 262144u; // with MAT_PAINTMASK: the mask sheet is on UV set 2
+const uint MAT_SKIRT = 524288u; // fallback desert ground skirt: pushed behind terrain, roads, and prefabs in depth
+const uint MAT_TERRAIN = 1048576u; // terrain strip mesh: pushed slightly behind opaque asphalt roads and prefabs
 const uint MAT_DETAIL = 32768u; // detail tuft: vertex rgb = instance tint I, alpha = model vertex red V.r
 const uint MAT_NOCAST = 8192u; // casts no sun shadow (terrain, road and sidewalk ground)
 const uint MAX_CHUNKS = 1024u;
@@ -309,9 +311,16 @@ vec4 view_clip(vec3 rel) {
 // the same spot": here the vertex is moved toward the eye by DECAL_PULL of its distance, which
 // moves it in depth only (the screen position stays). Camera views only. The same shift in the
 // depth pre-pass and the colour pass, so the equal test of the cut-out pass still holds.
-const float DECAL_PULL = 6.0e-4;
+const float DECAL_PULL = 8.0e-4;
+const float TERRAIN_PUSH = 1.2e-4;
+const float SKIRT_PUSH = 1.5e-3;
 vec4 view_clip_mat(vec3 rel, uint mat) {
-    if ((mats[mat & 0x7FFFFFFFu].m.y & MAT_DECAL) != 0u && pc.bucket < SHADOW_BUCKET) rel *= 1.0 - DECAL_PULL;
+    uint mf = mats[mat & 0x7FFFFFFFu].m.y;
+    if (pc.bucket < SHADOW_BUCKET) {
+        if ((mf & MAT_DECAL) != 0u) rel *= 1.0 - DECAL_PULL;
+        else if ((mf & MAT_SKIRT) != 0u) rel *= 1.0 + SKIRT_PUSH;
+        else if ((mf & MAT_TERRAIN) != 0u) rel *= 1.0 + TERRAIN_PUSH;
+    }
     return view_clip(rel);
 }
 
@@ -412,20 +421,46 @@ vec3 sky_bottom_layer(vec3 behind, float s, vec3 fog) {
     return mix(c, sky_fogged(base * ring, 33.8, s, fog), a);
 }
 
-// Procedural daytime blue-sky gradient used when a skybox texture is missing (e.g. ATS 1.32
-// climate mismatch) or evaluates to black during daylight. Self-scales against F.sun_color.w so
-// horizon and zenith stay balanced across exposure values without clipping white.
+// Procedural sunlit Southwest midday sky dome gradient used when a skybox texture is missing
+// (e.g. ATS 1.32 climate mismatch) or evaluates too dark under fixed daytime exposure.
+// Real daytime skies get BRIGHTER near the horizon (Rayleigh + Mie haze): deep cerulean overhead
+// transitioning smoothly to a bright warm pale-blue/cream horizon with soft sunlit clouds.
 vec3 procedural_day_sky(vec3 dir, vec3 fogc, float sd, float clear_sun) {
     float exp_now = clamp(F.sun_color.w, 0.04, 2.0);
-    float h = pow(clamp(dir.y, 0.0, 1.0), 0.55);
-    vec3 zenith = vec3(0.06, 0.22, 0.72) / exp_now;
+    float up = clamp(dir.y, 0.0, 1.0);
+    float h = pow(up, 0.44);
+    vec3 zenith = vec3(0.08, 0.27, 0.78) / exp_now;
+    vec3 base_horizon = vec3(0.66, 0.79, 0.90) / exp_now;
+    vec3 warm_horizon = vec3(0.92, 0.87, 0.76) / exp_now;
+    vec3 bright_horizon = mix(base_horizon, warm_horizon, pow(sd, 3.0) * 0.45 * clear_sun);
     vec3 fog_disp = fogc * exp_now;
     float fog_lum = dot(fog_disp, vec3(0.2126, 0.7152, 0.0722));
-    vec3 horizon = (fog_lum > 0.02 && fog_lum < 1.2)
-        ? fogc * (min(fog_lum, 0.55) / fog_lum)
-        : vec3(0.45, 0.66, 0.90) / exp_now;
+    // Only blend in climate fog when it is genuinely bright daytime haze; never pull horizon navy-dark.
+    float fog_w = smoothstep(0.38, 0.72, fog_lum) * 0.45;
+    vec3 horizon = mix(bright_horizon, fogc, fog_w);
     vec3 sky = mix(horizon, zenith, h);
-    sky += (vec3(0.95, 0.82, 0.58) / exp_now) * pow(sd, 48.0) * 0.45 * clear_sun;
+
+    // Soft sunlit Southwest cumulus/cirrus wisps projected gently onto the upper sky dome.
+    if (up > 0.02 && clear_sun > 0.1) {
+        vec2 cp = dir.xz / (up + 0.16) * 0.95 + vec2(F.weather2.x * 0.0025, 0.35);
+        float c1 = sky_fbm(cp);
+        float c2 = sky_fbm(cp * 2.1 + vec2(4.7, -2.3));
+        float cloud = smoothstep(0.49, 0.78, c1 * 0.72 + c2 * 0.28);
+        float fade = smoothstep(0.02, 0.20, up) * (1.0 - smoothstep(0.86, 1.0, up) * 0.25);
+        vec3 cloud_col = mix(
+            vec3(0.68, 0.76, 0.86) / exp_now,
+            vec3(1.00, 0.97, 0.92) / exp_now,
+            clamp(0.55 + 0.45 * sd, 0.0, 1.0)
+        );
+        sky = mix(sky, cloud_col, cloud * fade * 0.48 * clear_sun);
+    }
+
+    // Subtle warm golden solar scattering halo and bright disc.
+    sky += (vec3(1.00, 0.88, 0.64) / exp_now) * (pow(sd, 6.0) * 0.14 + pow(sd, 48.0) * 0.48) * clear_sun;
+    // Below horizon: hold the bright horizon haze so distant terrain seams never show a dark stripe.
+    if (dir.y < 0.0) {
+        sky = mix(horizon, bright_horizon, smoothstep(0.0, -0.08, dir.y));
+    }
     return sky;
 }
 
@@ -478,7 +513,8 @@ vec3 sky_radiance(vec3 dir, float disc) {
         // fogged by its own radius; nothing else (no night term, no boost). Alpha is the mask picture (spec 9.10 M1; 1 when the climate names none).
         vec3 fogc = fog_color(dir);
         vec3 sky_src = tex_col * F.sky_col.rgb + (1.0 - layer_alpha) * tex_col * F.starmap_col.rgb;
-        if (F.sun.y > 0.05 && max(sky_src.r, max(sky_src.g, sky_src.b)) < 1e-3) {
+        float sky_src_disp = max(sky_src.r, max(sky_src.g, sky_src.b)) * clamp(F.sun_color.w, 0.04, 2.0);
+        if (F.sun.y > 0.05 && sky_src_disp < 0.06) {
             return procedural_day_sky(dir, fogc, sd, clear_sun);
         }
         vec3 dome = sky_fogged(tex_col * F.starmap_col.rgb, 35.7, dir.y, fogc);

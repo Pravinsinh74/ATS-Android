@@ -9,50 +9,73 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- Optional debug telemetry bar (OFF by default; toggle in Options -> Graphics) -->
+    <!-- Optional debug telemetry bar (OFF by default; toggle in Options -> Graphics).
+         Anchored immediately to the right of the 192dp Route Advisor so stats are never clipped. -->
     <TextView
         android:id="@+id/worldHud"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|start"
-        android:layout_marginStart="12dp"
-        android:layout_marginTop="12dp"
-        android:layout_marginEnd="96dp"
-        android:background="#990D1117"
+        android:layout_marginStart="212dp"
+        android:layout_marginTop="10dp"
+        android:layout_marginEnd="264dp"
+        android:background="#B30D1117"
         android:fontFamily="monospace"
-        android:paddingHorizontal="10dp"
-        android:paddingVertical="6dp"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="5dp"
         android:text="@string/world_loading"
         android:textColor="#E6EDF3"
         android:textSize="9sp"
         android:visibility="gone" />
 
-    <!-- Top-right subtle translucent ATS action strip -->
+    <!-- Top-right sleek rounded icon buttons -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|end"
-        android:layout_margin="12dp"
+        android:layout_margin="10dp"
+        android:gravity="center_vertical"
         android:orientation="horizontal">
 
         <Button
             android:id="@+id/btnToggleGps"
-            android:layout_width="42dp"
+            android:layout_width="34dp"
             android:layout_height="34dp"
-            android:layout_marginEnd="5dp"
-            android:background="@drawable/ats_btn_glass"
-            android:fontFamily="sans-serif-medium"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/ctl_round_btn"
             android:padding="0dp"
-            android:text="GPS"
+            android:text="◎"
             android:textColor="#E6E9EE"
-            android:textSize="9sp" />
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnLights"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/ctl_round_btn"
+            android:padding="0dp"
+            android:text="☀"
+            android:textColor="#E6E9EE"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnHorn"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/ctl_round_btn"
+            android:padding="0dp"
+            android:text="📢"
+            android:textColor="#E6E9EE"
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btnToggleAudio"
-            android:layout_width="38dp"
+            android:layout_width="34dp"
             android:layout_height="34dp"
-            android:layout_marginEnd="5dp"
-            android:background="@drawable/ats_btn_glass"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/ctl_round_btn"
             android:padding="0dp"
             android:text="♪"
             android:textColor="#E6E9EE"
@@ -60,55 +83,55 @@
 
         <Button
             android:id="@+id/btnCycleJob"
-            android:layout_width="38dp"
+            android:layout_width="34dp"
             android:layout_height="34dp"
-            android:layout_marginEnd="5dp"
-            android:background="@drawable/ats_btn_glass"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/ctl_round_btn"
             android:padding="0dp"
             android:text="⛟"
             android:textColor="#E6E9EE"
-            android:textSize="13sp" />
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnCamMode"
-            android:layout_width="56dp"
+            android:layout_width="42dp"
             android:layout_height="34dp"
-            android:layout_marginEnd="5dp"
+            android:layout_marginEnd="6dp"
             android:background="@drawable/ats_btn_glass"
             android:fontFamily="sans-serif-medium"
             android:padding="0dp"
             android:text="CHASE"
             android:textColor="#E6E9EE"
-            android:textSize="9sp" />
+            android:textSize="8sp" />
 
         <Button
             android:id="@+id/btnExitWorld"
-            android:layout_width="38dp"
+            android:layout_width="34dp"
             android:layout_height="34dp"
-            android:background="@drawable/ats_btn_glass"
+            android:background="@drawable/ctl_round_btn"
             android:padding="0dp"
             android:text="❚❚"
             android:textColor="#E6E9EE"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
     </LinearLayout>
 
-    <!-- Authentic ATS 1.32 Route Advisor (/ui/adviser.sii + /ui/adviser_map.sii, bottom-right above pedals) -->
+    <!-- Authentic ATS 1.32 Route Advisor (compact top-left, ~25% screen width) -->
     <LinearLayout
         android:id="@+id/adviserPanel"
-        android:layout_width="210dp"
+        android:layout_width="192dp"
         android:layout_height="wrap_content"
-        android:layout_gravity="bottom|end"
-        android:layout_marginEnd="10dp"
-        android:layout_marginBottom="98dp"
-        android:background="#E816181C"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="10dp"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/ats_adviser_bg"
         android:orientation="vertical"
         android:padding="1dp">
 
-        <!-- SCS adviser tab bar: decoded /material/ui/adviser/ tab icon sprites -->
+        <!-- Interactive SCS adviser tab bar + compact map zoom button -->
         <LinearLayout
             android:id="@+id/adviserTabStrip"
             android:layout_width="match_parent"
-            android:layout_height="24dp"
+            android:layout_height="22dp"
             android:background="#E8262930"
             android:gravity="center_vertical"
             android:orientation="horizontal">
@@ -119,7 +142,9 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:background="#3AE5A01D"
-                android:contentDescription="Map"
+                android:clickable="true"
+                android:contentDescription="Navigation"
+                android:focusable="true"
                 android:padding="3dp"
                 android:scaleType="fitCenter" />
 
@@ -128,7 +153,9 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:contentDescription="Job"
+                android:clickable="true"
+                android:contentDescription="Job Info"
+                android:focusable="true"
                 android:padding="3dp"
                 android:scaleType="fitCenter" />
 
@@ -137,7 +164,9 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:contentDescription="Damage"
+                android:clickable="true"
+                android:contentDescription="Truck Diagnostics"
+                android:focusable="true"
                 android:padding="3dp"
                 android:scaleType="fitCenter" />
 
@@ -146,9 +175,24 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:contentDescription="Info"
+                android:clickable="true"
+                android:contentDescription="Assistance"
+                android:focusable="true"
                 android:padding="3dp"
                 android:scaleType="fitCenter" />
+
+            <TextView
+                android:id="@+id/adviserZoomBtn"
+                android:layout_width="24dp"
+                android:layout_height="match_parent"
+                android:background="#26FFFFFF"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="1x"
+                android:textColor="#E6E9EE"
+                android:textSize="8sp" />
         </LinearLayout>
 
         <View
@@ -159,17 +203,30 @@
         <com.example.opentrucksim.RouteAdvisorMapView
             android:id="@+id/adviserMap"
             android:layout_width="match_parent"
-            android:layout_height="96dp"
+            android:layout_height="82dp"
             android:layout_margin="2dp" />
+
+        <TextView
+            android:id="@+id/adviserTabContent"
+            android:layout_width="match_parent"
+            android:layout_height="82dp"
+            android:layout_margin="2dp"
+            android:background="#E614171A"
+            android:fontFamily="sans-serif"
+            android:lineSpacingExtra="2dp"
+            android:padding="8dp"
+            android:textColor="#E6E9EE"
+            android:textSize="9.5sp"
+            android:visibility="gone" />
 
         <LinearLayout
             android:id="@+id/adviserStrip"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#F51A1C22"
+            android:background="#F01A1C22"
             android:orientation="vertical"
             android:paddingHorizontal="6dp"
-            android:paddingVertical="4dp">
+            android:paddingVertical="3dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -179,9 +236,9 @@
 
                 <ImageView
                     android:id="@+id/adviserLogoImg"
-                    android:layout_width="14dp"
-                    android:layout_height="14dp"
-                    android:layout_marginEnd="4dp"
+                    android:layout_width="12dp"
+                    android:layout_height="12dp"
+                    android:layout_marginEnd="3dp"
                     android:scaleType="fitCenter"
                     android:visibility="gone" />
 
@@ -192,30 +249,30 @@
                     android:fontFamily="sans-serif-condensed"
                     android:text="0"
                     android:textColor="#F5F7FA"
-                    android:textSize="16sp"
+                    android:textSize="14sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="3dp"
+                    android:layout_marginStart="2dp"
                     android:fontFamily="sans-serif"
                     android:text="MPH"
                     android:textColor="#9AA2AE"
-                    android:textSize="8sp" />
+                    android:textSize="7.5sp" />
 
                 <TextView
                     android:id="@+id/adviserGear"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="6dp"
                     android:background="#FF30343C"
                     android:fontFamily="sans-serif-medium"
-                    android:paddingHorizontal="7dp"
+                    android:paddingHorizontal="6dp"
                     android:paddingVertical="1dp"
                     android:text="N"
-                    android:textColor="#FFF0C62A"
-                    android:textSize="10sp"
+                    android:textColor="#FFE5A01D"
+                    android:textSize="9sp"
                     android:textStyle="bold" />
 
                 <View
@@ -232,7 +289,7 @@
                     android:maxLines="1"
                     android:text="HIGHWAY"
                     android:textColor="#DCE1E8"
-                    android:textSize="8sp" />
+                    android:textSize="7.5sp" />
             </LinearLayout>
 
             <ProgressBar
@@ -244,20 +301,20 @@
                 android:max="2100"
                 android:progress="650"
                 android:progressBackgroundTint="#33FFFFFF"
-                android:progressTint="#FFF0C62A" />
+                android:progressTint="#FFE5A01D" />
 
             <TextView
                 android:id="@+id/adviserJob"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="1dp"
                 android:ellipsize="end"
                 android:fontFamily="sans-serif"
                 android:maxLines="1"
                 android:singleLine="true"
                 android:text="FREE ROAM"
-                android:textColor="#FFF0C62A"
-                android:textSize="8sp" />
+                android:textColor="#FFE5A01D"
+                android:textSize="7.5sp" />
         </LinearLayout>
     </LinearLayout>
 
@@ -332,13 +389,13 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Bottom-right FREE height + speed controls (shifted left so never overlapping Route Advisor) -->
+    <!-- Bottom-right FREE height + speed controls (compact, clear of top-left Advisor) -->
     <LinearLayout
         android:id="@+id/freeHeightPad"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
-        android:layout_marginEnd="232dp"
+        android:layout_marginEnd="16dp"
         android:layout_marginBottom="16dp"
         android:gravity="end"
         android:orientation="vertical"
@@ -346,19 +403,19 @@
 
         <Button
             android:id="@+id/btnBoost"
-            android:layout_width="60dp"
-            android:layout_height="40dp"
+            android:layout_width="52dp"
+            android:layout_height="34dp"
             android:layout_marginBottom="4dp"
             android:background="@drawable/ats_btn_glass"
             android:fontFamily="sans-serif-medium"
             android:text="1x"
             android:textColor="#E6E9EE"
-            android:textSize="11sp" />
+            android:textSize="10sp" />
 
         <Button
             android:id="@+id/btnUp"
-            android:layout_width="60dp"
-            android:layout_height="46dp"
+            android:layout_width="52dp"
+            android:layout_height="40dp"
             android:layout_marginBottom="4dp"
             android:background="@drawable/ats_btn_glass"
             android:fontFamily="sans-serif-medium"
@@ -368,8 +425,8 @@
 
         <Button
             android:id="@+id/btnDown"
-            android:layout_width="60dp"
-            android:layout_height="46dp"
+            android:layout_width="52dp"
+            android:layout_height="40dp"
             android:background="@drawable/ats_btn_glass"
             android:fontFamily="sans-serif-medium"
             android:text="DN"
@@ -377,70 +434,187 @@
             android:textSize="10sp" />
     </LinearLayout>
 
-    <!-- Bottom-left subtle dark glass DRIVE steering arrows -->
+    <!-- Bottom-left sculpted DRIVE steering buttons with turn signals & hazard above -->
     <LinearLayout
         android:id="@+id/driveSteerPad"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|start"
-        android:layout_margin="18dp"
-        android:orientation="horizontal"
+        android:layout_marginStart="16dp"
+        android:layout_marginBottom="14dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
         android:visibility="gone">
 
-        <Button
-            android:id="@+id/btnSteerLeft"
-            android:layout_width="76dp"
-            android:layout_height="64dp"
-            android:layout_marginEnd="10dp"
-            android:alpha="0.78"
-            android:background="@drawable/ats_btn_glass"
-            android:text="◄"
-            android:textColor="#E6E9EE"
-            android:textSize="20sp" />
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <Button
-            android:id="@+id/btnSteerRight"
-            android:layout_width="76dp"
-            android:layout_height="64dp"
-            android:alpha="0.78"
-            android:background="@drawable/ats_btn_glass"
-            android:text="►"
-            android:textColor="#E6E9EE"
-            android:textSize="20sp" />
+            <Button
+                android:id="@+id/btnSigLeft"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="10dp"
+                android:background="@drawable/ctl_round_btn"
+                android:padding="0dp"
+                android:text="◄"
+                android:textColor="#E6E9EE"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnHazard"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:layout_marginEnd="10dp"
+                android:background="@drawable/ctl_round_btn"
+                android:padding="0dp"
+                android:text="△"
+                android:textColor="#FF7B72"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnSigRight"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:background="@drawable/ctl_round_btn"
+                android:padding="0dp"
+                android:text="►"
+                android:textColor="#E6E9EE"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnSteerLeft"
+                android:layout_width="76dp"
+                android:layout_height="62dp"
+                android:layout_marginEnd="10dp"
+                android:background="@drawable/ctl_steer_btn"
+                android:text="◄"
+                android:textColor="#F0F2F5"
+                android:textSize="22sp" />
+
+            <Button
+                android:id="@+id/btnSteerRight"
+                android:layout_width="76dp"
+                android:layout_height="62dp"
+                android:background="@drawable/ctl_steer_btn"
+                android:text="►"
+                android:textColor="#F0F2F5"
+                android:textSize="22sp" />
+        </LinearLayout>
     </LinearLayout>
 
-    <!-- Bottom-right subtle dark glass DRIVE brake/throttle pedals -->
+    <!-- Bottom-right sculpted pedals + vertical D/N/R shifter + Parking Brake (P) -->
     <LinearLayout
         android:id="@+id/drivePedalPad"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
-        android:layout_margin="18dp"
+        android:layout_marginEnd="14dp"
+        android:layout_marginBottom="14dp"
+        android:gravity="bottom"
         android:orientation="horizontal"
         android:visibility="gone">
 
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="10dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <Button
+                android:id="@+id/btnParkBrake"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:layout_marginBottom="6dp"
+                android:background="@drawable/ctl_round_btn"
+                android:fontFamily="sans-serif-medium"
+                android:padding="0dp"
+                android:text="P"
+                android:textColor="#FF7B72"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="36dp"
+                android:layout_height="wrap_content"
+                android:background="@drawable/ctl_shifter_pill"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:paddingVertical="3dp">
+
+                <TextView
+                    android:id="@+id/btnGearD"
+                    android:layout_width="match_parent"
+                    android:layout_height="22dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:text="D"
+                    android:textColor="#FFE5A01D"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnGearN"
+                    android:layout_width="match_parent"
+                    android:layout_height="20dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:text="N"
+                    android:textColor="#9AA2AE"
+                    android:textSize="9.5sp" />
+
+                <TextView
+                    android:id="@+id/btnGearR"
+                    android:layout_width="match_parent"
+                    android:layout_height="20dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:text="R"
+                    android:textColor="#9AA2AE"
+                    android:textSize="9.5sp" />
+            </LinearLayout>
+        </LinearLayout>
+
         <Button
             android:id="@+id/btnBrake"
-            android:layout_width="70dp"
-            android:layout_height="64dp"
+            android:layout_width="78dp"
+            android:layout_height="68dp"
             android:layout_marginEnd="10dp"
-            android:alpha="0.78"
-            android:background="@drawable/ats_btn_glass"
+            android:background="@drawable/ctl_pedal_brake"
             android:fontFamily="sans-serif-medium"
-            android:text="‖\nBRAKE"
+            android:gravity="bottom|center_horizontal"
+            android:paddingBottom="8dp"
+            android:text="BRAKE"
             android:textColor="#E2C3C0"
-            android:textSize="9sp" />
+            android:textSize="8.5sp" />
 
         <Button
             android:id="@+id/btnGas"
-            android:layout_width="78dp"
-            android:layout_height="84dp"
-            android:alpha="0.82"
-            android:background="@drawable/ats_btn_glass"
+            android:layout_width="60dp"
+            android:layout_height="112dp"
+            android:background="@drawable/ctl_pedal_gas"
             android:fontFamily="sans-serif-medium"
-            android:text="▲\nGAS"
+            android:gravity="bottom|center_horizontal"
+            android:paddingBottom="10dp"
+            android:text="GAS"
             android:textColor="#E6E9EE"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
     </LinearLayout>
 
     <!-- Unified ATS 1.32 Pause / World Map / Jobs / Options modal frame -->
@@ -451,7 +625,7 @@
         android:background="#B80C0E11"
         android:clickable="true"
         android:focusable="true"
-        android:padding="20dp"
+        android:padding="12dp"
         android:visibility="gone">
 
         <LinearLayout
@@ -462,11 +636,11 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
+                android:layout_height="40dp"
                 android:background="#E61B1F24"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="16dp">
+                android:paddingHorizontal="14dp">
 
                 <TextView
                     android:id="@+id/pauseTitle"
@@ -477,19 +651,19 @@
                     android:letterSpacing="0.08"
                     android:text="PAUSED"
                     android:textColor="#F0F2F5"
-                    android:textSize="14sp"
+                    android:textSize="13.5sp"
                     android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnPauseClose"
-                    android:layout_width="86dp"
-                    android:layout_height="30dp"
+                    android:layout_width="82dp"
+                    android:layout_height="28dp"
                     android:background="@drawable/ats_btn_amber"
                     android:fontFamily="sans-serif-medium"
                     android:padding="0dp"
                     android:text="RESUME"
                     android:textColor="#0E1012"
-                    android:textSize="11sp"
+                    android:textSize="10.5sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
@@ -509,8 +683,18 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:padding="14dp" />
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="8dp" />
             </ScrollView>
+
+            <!-- Dedicated non-clipped bottom footer bar -->
+            <LinearLayout
+                android:id="@+id/pauseFooter"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#F014171A"
+                android:orientation="vertical"
+                android:visibility="gone" />
         </LinearLayout>
     </FrameLayout>
 

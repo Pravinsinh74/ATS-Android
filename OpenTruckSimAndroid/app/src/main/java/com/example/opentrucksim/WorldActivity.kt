@@ -51,6 +51,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var pauseOverlay: View
     private lateinit var pauseTitle: TextView
     private lateinit var pauseBody: LinearLayout
+    private lateinit var pauseFooter: LinearLayout
 
     private val running = AtomicBoolean(false)
     private var renderThread: Thread? = null
@@ -159,6 +160,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
         pauseOverlay = findViewById(R.id.pauseOverlay)
         pauseTitle = findViewById(R.id.pauseTitle)
         pauseBody = findViewById(R.id.pauseBody)
+        pauseFooter = findViewById(R.id.pauseFooter)
 
         // Load real ATS loading.sii & adviser.sii sprites decoded from base.scs if present.
         val uiDir = File(filesDir, "ats_ui")
@@ -180,26 +182,22 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 iv.visibility = View.VISIBLE
             }
         }
-        val advBg = File(uiDir, "adviser_bg.png")
-        if (advBg.exists()) {
-            BitmapFactory.decodeFile(advBg.absolutePath)?.let { bmp ->
-                adviserPanel.background = android.graphics.drawable.BitmapDrawable(resources, bmp).apply {
-                    alpha = 232
-                }
-            }
-        }
-        val advBar = File(uiDir, "adviser_bar.png")
-        if (advBar.exists()) {
-            BitmapFactory.decodeFile(advBar.absolutePath)?.let { bmp ->
-                adviserTabStrip.background = android.graphics.drawable.BitmapDrawable(resources, bmp).apply {
-                    alpha = 240
-                }
-            }
-        }
+        // Keep crisp beveled ats_adviser_bg.xml on adviserPanel and compact height on adviserStrip.
+        // Do NOT set adviser_bg.png / adviser_bar.png as BitmapDrawable backgrounds because their
+        // intrinsic PNG height inflates the LinearLayout below the job bar.
+        adviserPanel.minimumHeight = 0
+        adviserTabStrip.minimumHeight = 0
+        findViewById<View>(R.id.adviserStrip).minimumHeight = 0
         val advLimit = File(uiDir, "adviser_limit.png")
         if (advLimit.exists()) {
             BitmapFactory.decodeFile(advLimit.absolutePath)?.let { bmp ->
                 adviserMap.setLimitSignBitmap(AtsUiKit.cropFirstFrame(bmp))
+            }
+        }
+        val advPlayer = File(uiDir, "player_arrow.png")
+        if (advPlayer.exists()) {
+            BitmapFactory.decodeFile(advPlayer.absolutePath)?.let { bmp ->
+                adviserMap.setPlayerArrowBitmap(AtsUiKit.cropFirstFrame(bmp))
             }
         }
         val tabIcons = listOf(
@@ -208,16 +206,108 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
             R.id.adviserTabDmg to "ico_diag.png",
             R.id.adviserTabInfo to "ico_options.png",
         )
-        for ((idx, pair) in tabIcons.withIndex()) {
-            val (viewId, fileName) = pair
-            val iv = findViewById<ImageView>(viewId)
-            val f = File(uiDir, fileName)
+        val adviserTabContent = findViewById<TextView>(R.id.adviserTabContent)
+        val adviserZoomBtn = findViewById<TextView>(R.id.adviserZoomBtn)
+        val tabViews = tabIcons.map { findViewById<ImageView>(it.first) }
+        fun selectAdviserTab(tabIdx: Int) {
+            tabViews.forEachIndexed { idx, iv ->
+                iv.setBackgroundColor(if (idx == tabIdx) Color.parseColor("#3AE5A01D") else Color.TRANSPARENT)
+                iv.alpha = if (idx == tabIdx) 1.0f else 0.70f
+            }
+            if (tabIdx == 0) {
+                adviserMap.visibility = View.VISIBLE
+                adviserTabContent.visibility = View.GONE
+                adviserZoomBtn.visibility = View.VISIBLE
+            } else {
+                adviserMap.visibility = View.GONE
+                adviserTabContent.visibility = View.VISIBLE
+                adviserZoomBtn.visibility = View.GONE
+                adviserTabContent.text = when (tabIdx) {
+                    1 -> "JOB INFO\n${adviserJob.text}\nDest: ${adviserNav.text}\nBalance: \$${prefs.balanceUsd}"
+                    2 -> "DIAGNOSTICS\nTruck: ${prefs.selectedTruck.replace('_', ' ').uppercase()}\nEngine: 100%  •  Chassis: 100%\nFuel: 84%  •  Air: 92 PSI"
+                    else -> "ASSISTANCE\n• Roadside Tow: Pause → Map\n• Quick Jobs: ⛟ top-right\n• Tap ◎ to cycle Advisor"
+                }
+            }
+        }
+        tabIcons.forEachIndexed { idx, pair ->
+            val iv = tabViews[idx]
+            val f = File(uiDir, pair.second)
             if (f.exists()) {
                 BitmapFactory.decodeFile(f.absolutePath)?.let { bmp ->
                     iv.setImageBitmap(AtsUiKit.cropFirstFrame(bmp))
-                    iv.alpha = if (idx == 0) 1.0f else 0.72f
                 }
             }
+            iv.setOnClickListener { selectAdviserTab(idx) }
+        }
+        selectAdviserTab(0)
+        adviserZoomBtn.setOnClickListener {
+            adviserZoomBtn.text = adviserMap.cycleZoom()
+        }
+
+        // Sculpted truck-sim auxiliary controls (signals, hazard, lights, horn, P brake, D/N/R shifter)
+        var parkBrakeOn = false
+        var lightsOn = false
+        var sigLeftOn = false
+        var sigRightOn = false
+        var hazardOn = false
+        var gearSel = "D"
+        val btnPark = findViewById<Button>(R.id.btnParkBrake)
+        val btnLights = findViewById<Button>(R.id.btnLights)
+        val btnHorn = findViewById<Button>(R.id.btnHorn)
+        val btnSigL = findViewById<Button>(R.id.btnSigLeft)
+        val btnSigR = findViewById<Button>(R.id.btnSigRight)
+        val btnHazard = findViewById<Button>(R.id.btnHazard)
+        val btnGearD = findViewById<TextView>(R.id.btnGearD)
+        val btnGearN = findViewById<TextView>(R.id.btnGearN)
+        val btnGearR = findViewById<TextView>(R.id.btnGearR)
+        fun syncGearNative() {
+            val gInt = when (gearSel) {
+                "R" -> -1
+                "N" -> 0
+                else -> 1
+            }
+            val h = activeHandle
+            if (h != 0L) {
+                bridge.nativeWorldSetGear(h, gInt, if (parkBrakeOn) 1 else 0)
+            }
+        }
+        fun updateGearUi() {
+            btnGearD.setTextColor(if (gearSel == "D") AtsUiKit.COLOR_ACCENT else Color.parseColor("#9AA2AE"))
+            btnGearN.setTextColor(if (gearSel == "N") AtsUiKit.COLOR_ACCENT else Color.parseColor("#9AA2AE"))
+            btnGearR.setTextColor(if (gearSel == "R") AtsUiKit.COLOR_ACCENT else Color.parseColor("#9AA2AE"))
+            btnPark.isSelected = parkBrakeOn
+            syncGearNative()
+        }
+        btnGearD.setOnClickListener { gearSel = "D"; parkBrakeOn = false; updateGearUi() }
+        btnGearN.setOnClickListener { gearSel = "N"; driveThrottle = 0f; updateGearUi() }
+        btnGearR.setOnClickListener { gearSel = "R"; parkBrakeOn = false; updateGearUi() }
+        btnPark.setOnClickListener {
+            parkBrakeOn = !parkBrakeOn
+            updateGearUi()
+            Toast.makeText(this, if (parkBrakeOn) "Parking Brake ON" else "Parking Brake OFF", Toast.LENGTH_SHORT).show()
+        }
+        btnLights.setOnClickListener {
+            lightsOn = !lightsOn
+            btnLights.isSelected = lightsOn
+            Toast.makeText(this, if (lightsOn) "Headlights ON" else "Headlights OFF", Toast.LENGTH_SHORT).show()
+        }
+        btnHorn.setOnClickListener {
+            Toast.makeText(this, "HONK!", Toast.LENGTH_SHORT).show()
+        }
+        btnSigL.setOnClickListener {
+            sigLeftOn = !sigLeftOn
+            if (sigLeftOn) { sigRightOn = false; hazardOn = false }
+            btnSigL.isSelected = sigLeftOn; btnSigR.isSelected = sigRightOn; btnHazard.isSelected = hazardOn
+        }
+        btnSigR.setOnClickListener {
+            sigRightOn = !sigRightOn
+            if (sigRightOn) { sigLeftOn = false; hazardOn = false }
+            btnSigL.isSelected = sigLeftOn; btnSigR.isSelected = sigRightOn; btnHazard.isSelected = hazardOn
+        }
+        btnHazard.setOnClickListener {
+            hazardOn = !hazardOn
+            sigLeftOn = hazardOn; sigRightOn = hazardOn
+            btnSigL.isSelected = sigLeftOn; btnSigR.isSelected = sigRightOn; btnHazard.isSelected = hazardOn
         }
         val atsAmber = android.content.res.ColorStateList.valueOf(AtsUiKit.COLOR_ACCENT)
         loadingProgress.progressTintList = atsAmber
@@ -309,12 +399,18 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         findViewById<Button>(R.id.btnExitWorld).setOnClickListener { openPauseOverlay() }
-        findViewById<Button>(R.id.btnPauseClose).setOnClickListener { pauseOverlay.visibility = View.GONE }
+        findViewById<Button>(R.id.btnPauseClose).setOnClickListener {
+            pauseFooter.removeAllViews()
+            pauseFooter.visibility = View.GONE
+            pauseOverlay.visibility = View.GONE
+        }
     }
 
     private fun showPausePanel(title: String) {
         pauseTitle.text = title
         pauseBody.removeAllViews()
+        pauseFooter.removeAllViews()
+        pauseFooter.visibility = View.GONE
         pauseOverlay.visibility = View.VISIBLE
     }
 
@@ -346,8 +442,8 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
         addPauseRow("Loading verified cities...") {}
         menuWorker.execute {
             val raw = bridge.nativeListCities(dir)
-            val names = raw.lines()
-                .mapNotNull { it.split("|").firstOrNull()?.takeIf { n -> n.isNotBlank() } }
+            val points = AtsUiKit.parseCityPoints(raw)
+            val names = points.map { it.name }
             runOnUiThread {
                 pauseTitle.text = "WORLD MAP  (${names.size} CITIES)"
                 AtsUiKit.buildWorldMapPanel(
@@ -363,6 +459,8 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         pendingCityName = n
                     },
                     onBack = { openPauseOverlay() },
+                    footer = pauseFooter,
+                    cityPoints = points,
                 )
             }
         }
@@ -390,6 +488,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         pendingJobIdx = idx
                     },
                     onBack = { openPauseOverlay() },
+                    footer = pauseFooter,
                 )
             }
         }
@@ -409,10 +508,12 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 pendingApplySettings = true
             },
             onClose = { openPauseOverlay() },
+            footer = pauseFooter,
             onCopyReport = {
                 val clip = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.15.0")
-                val summary = "OpenATS $ver | truck=${prefs.selectedTruck} | city=${prefs.selectedCity} | dir=$gameDir"
+                val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrDefault("0.21.0")
+                val extra = if (prefs.lastGfxReport.isNotBlank()) "\n${prefs.lastGfxReport}" else ""
+                val summary = "OpenATS $ver | preset=${prefs.presetLabel()} | truck=${prefs.selectedTruck} | city=${prefs.selectedCity} | dir=$gameDir$extra"
                 clip.setPrimaryClip(android.content.ClipData.newPlainText("ATS Report", summary))
                 Toast.makeText(this, "Copied report to clipboard", Toast.LENGTH_SHORT).show()
             },
@@ -421,6 +522,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 audioMuted = prefs.audioMuted
                 audioBtn.text = if (audioMuted) "✕" else "♪"
             },
+            onTitleChanged = { pauseTitle.text = it },
         )
     }
 
@@ -543,6 +645,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             activeHandle = handle
             hasTruck = !initMsg.contains("truck=none")
+            prefs.lastGfxReport = initMsg
             camMode = if (hasTruck) 1 else 0
             val audioPath = initMsg.split("|")
                 .firstOrNull { it.startsWith("audio=") }

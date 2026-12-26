@@ -39,8 +39,235 @@ object AtsUiKit {
     val COLOR_DIVIDER = Color.parseColor("#33FFFFFF")
     val COLOR_CARD = Color.parseColor("#CC1B1F24")
     val COLOR_CARD_DARK = Color.parseColor("#CC14171A")
+    const val DEFAULT_GAME_DIR = "/storage/emulated/0/PSP/Games/American Truck Simulator Oregon"
 
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).roundToInt()
+
+    fun hasAllFilesAccess(): Boolean {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            android.os.Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun requestAllFilesAccess(ctx: Context) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val intent = try {
+                android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    android.net.Uri.parse("package:${ctx.packageName}")
+                )
+            } catch (_: Exception) {
+                android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            }
+            try {
+                ctx.startActivity(intent)
+            } catch (_: Exception) {
+                try {
+                    ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun dirHasBaseScs(dir: File): Boolean =
+        dir.isDirectory && File(dir, "base.scs").isFile
+
+    private fun findBaseScsNested(dir: File, maxDepth: Int): File? {
+        if (!dir.isDirectory) return null
+        if (dirHasBaseScs(dir)) return dir
+        if (maxDepth <= 0) return null
+        val children = dir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name.lowercase() } ?: return null
+        for (c in children) {
+            if (dirHasBaseScs(c)) return c
+        }
+        if (maxDepth >= 2) {
+            for (c in children) {
+                val found = findBaseScsNested(c, maxDepth - 1)
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    /** Checks the default ATS Oregon path first, then scans `/storage/emulated/0/` 2 levels deep for `base.scs`. */
+    fun autoFindBaseScsDir(extraHint: String? = null): String? {
+        val candidates = listOfNotNull(
+            extraHint?.trim()?.takeIf { it.isNotEmpty() },
+            DEFAULT_GAME_DIR,
+            "/storage/emulated/0/PSP/Games/American Truck Simulator",
+            "/storage/emulated/0/ATS",
+            "/storage/emulated/0/Games",
+            "/storage/emulated/0/Download",
+            "/storage/emulated/0/PSP/Games",
+            "/storage/emulated/0",
+        )
+        for (c in candidates) {
+            val found = findBaseScsNested(File(c), 2)
+            if (found != null) return found.absolutePath
+        }
+        return null
+    }
+
+    fun showStorageAccessModal(ctx: Context, onDismiss: (() -> Unit)? = null) {
+        val dlg = android.app.Dialog(ctx)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.ats_panel_bg)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        }
+        root.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E61B1F24"))
+            setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), dp(ctx, 12))
+            addView(TextView(ctx).apply {
+                text = "STORAGE ACCESS REQUIRED"
+                setTextColor(COLOR_ACCENT)
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            })
+        })
+        root.addView(makeDivider(ctx))
+        root.addView(TextView(ctx).apply {
+            text = "Open ATS needs All Files Access to locate and load your American Truck Simulator 1.32 archives (base.scs, def.scs, DLCs) from storage.\n\nDefault path:\n$DEFAULT_GAME_DIR"
+            setTextColor(COLOR_TEXT)
+            textSize = 12.5f
+            setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 10))
+        })
+        root.addView(makeDivider(ctx))
+        root.addView(makeActionBar(
+            ctx,
+            secondaryText = "LATER",
+            onSecondary = {
+                dlg.dismiss()
+                onDismiss?.invoke()
+            },
+            primaryText = "GRANT STORAGE ACCESS",
+            onPrimary = {
+                dlg.dismiss()
+                requestAllFilesAccess(ctx)
+            },
+        ))
+        dlg.setContentView(root)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.window?.setLayout((ctx.resources.displayMetrics.widthPixels * 0.86).toInt(), WRAP_CONTENT)
+        dlg.setCancelable(true)
+        dlg.setOnCancelListener { onDismiss?.invoke() }
+        dlg.show()
+    }
+
+    fun showGameDirModal(ctx: Context, prefs: GamePrefs, onSaved: (String) -> Unit) {
+        val dlg = android.app.Dialog(ctx)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.ats_panel_bg)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        }
+        root.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E61B1F24"))
+            setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), dp(ctx, 12))
+            addView(TextView(ctx).apply {
+                text = "GAME ARCHIVE DIRECTORY"
+                setTextColor(COLOR_ACCENT)
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            })
+        })
+        root.addView(makeDivider(ctx))
+        val body = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), dp(ctx, 8))
+        }
+        val statusTv = TextView(ctx).apply {
+            text = if (hasAllFilesAccess()) {
+                "Enter the folder containing base.scs (or tap AUTO-FIND)."
+            } else {
+                "All Files Access is not granted yet. Grant access first, then tap AUTO-FIND."
+            }
+            setTextColor(COLOR_MUTED)
+            textSize = 11.5f
+            setPadding(0, 0, 0, dp(ctx, 8))
+        }
+        val input = android.widget.EditText(ctx).apply {
+            setText(prefs.gameDir.ifBlank { DEFAULT_GAME_DIR })
+            setTextColor(COLOR_TEXT)
+            setHintTextColor(COLOR_MUTED)
+            textSize = 12f
+            isSingleLine = true
+            setBackgroundResource(R.drawable.ats_row_bg)
+            setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+        }
+        body.addView(statusTv)
+        body.addView(input)
+        root.addView(body)
+        root.addView(makeDivider(ctx))
+        val actions = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+            addView(Button(ctx).apply {
+                text = "CANCEL"
+                setTextColor(COLOR_TEXT)
+                textSize = 11f
+                setBackgroundResource(R.drawable.ats_btn_glass)
+                setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(ctx, 34)).apply { marginEnd = dp(ctx, 6) }
+                setOnClickListener { dlg.dismiss() }
+            })
+            addView(Button(ctx).apply {
+                text = "AUTO-FIND"
+                setTextColor(COLOR_TEXT)
+                textSize = 11f
+                setBackgroundResource(R.drawable.ats_btn_glass)
+                setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(ctx, 34)).apply { marginEnd = dp(ctx, 6) }
+                setOnClickListener {
+                    if (!hasAllFilesAccess()) {
+                        requestAllFilesAccess(ctx)
+                        return@setOnClickListener
+                    }
+                    val found = autoFindBaseScsDir(input.text.toString())
+                    if (found != null) {
+                        input.setText(found)
+                        statusTv.text = "Found base.scs in:\n$found"
+                        statusTv.setTextColor(COLOR_ACCENT)
+                    } else {
+                        statusTv.text = "No base.scs found under /storage/emulated/0 (2 levels deep)."
+                        statusTv.setTextColor(Color.parseColor("#FF7B72"))
+                    }
+                }
+            })
+            addView(Button(ctx).apply {
+                text = "SET PATH"
+                setTextColor(COLOR_DARK_TEXT)
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setBackgroundResource(R.drawable.ats_btn_amber)
+                setPadding(dp(ctx, 18), 0, dp(ctx, 18), 0)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(ctx, 34))
+                setOnClickListener {
+                    val raw = input.text.toString().trim()
+                    if (raw.isEmpty()) return@setOnClickListener
+                    val resolved = findBaseScsNested(File(raw), 2)?.absolutePath ?: raw
+                    prefs.gameDir = resolved
+                    dlg.dismiss()
+                    onSaved(resolved)
+                }
+            })
+        }
+        root.addView(actions)
+        dlg.setContentView(root)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.window?.setLayout((ctx.resources.displayMetrics.widthPixels * 0.90).toInt(), WRAP_CONTENT)
+        dlg.show()
+    }
 
     fun cropFirstFrame(bmp: Bitmap): Bitmap {
         val w = bmp.width
@@ -155,60 +382,85 @@ object AtsUiKit {
         }
     }
 
-    // --- Tabbed ATS 1.32 Options Screen (GRAPHICS / AUDIO / CONTROLS / GAMEPLAY / DIAGNOSTICS) ---
+    data class CityPoint(val name: String, val x: Float, val z: Float, val hasCoords: Boolean = true)
+
+    fun parseCityPoints(raw: String): List<CityPoint> {
+        return raw.lines().mapNotNull { line ->
+            val p = line.split("|")
+            val name = p.firstOrNull()?.trim().orEmpty()
+            if (name.isEmpty()) return@mapNotNull null
+            if (p.size >= 4) {
+                val x = p[1].toFloatOrNull()
+                val z = p[3].toFloatOrNull()
+                if (x != null && z != null) {
+                    return@mapNotNull CityPoint(name, x, z, true)
+                }
+            }
+            CityPoint(name, 0f, 0f, false)
+        }
+    }
+
+    private fun setFooter(footer: LinearLayout?, view: View?) {
+        if (footer == null) return
+        footer.removeAllViews()
+        if (view != null) {
+            footer.addView(makeDivider(footer.context))
+            footer.addView(view)
+            footer.visibility = View.VISIBLE
+        } else {
+            footer.visibility = View.GONE
+        }
+    }
+
+    // --- Authentic PC ATS 1.32 Options Hub (6 icon tiles) + scrollable sub-pages ---
     fun buildOptionsPanel(
         ctx: Context,
         container: LinearLayout,
         prefs: GamePrefs,
         onApply: () -> Unit,
         onClose: () -> Unit,
+        footer: LinearLayout? = null,
         onCopyReport: (() -> Unit)? = null,
         onOpenDiagnostics: (() -> Unit)? = null,
         onAudioChanged: (() -> Unit)? = null,
+        onGameDirChanged: ((String) -> Unit)? = null,
+        onTitleChanged: ((String) -> Unit)? = null,
     ) {
-        val tabs = listOf("GRAPHICS", "AUDIO", "CONTROLS", "GAMEPLAY", "DIAGNOSTICS")
-        var activeTab = 0
+        val cats = listOf(
+            Triple("Graphics", "ico_dock_opts.png", "Preset, resolution, draw distance, FPS, Debug HUD"),
+            Triple("Audio", "ico_radio.png", "Master mute, engine & ambient volume, radio"),
+            Triple("Gameplay", "ico_job_market.png", "AI traffic density, home garage, active rig"),
+            Triple("Controls", "ico_cabin.png", "Steering sensitivity, camera FOV, seat tuning"),
+            Triple("Keys & Buttons", "ico_progress.png", "Touch steering, pedals, D/N/R & aux controls"),
+            Triple("Diagnostics", "ico_diag.png", "Archive folder, format report & fixture tools"),
+        )
 
-        val tabViews = mutableListOf<TextView>()
-        val contentArea = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 4), dp(ctx, 10), dp(ctx, 4), dp(ctx, 6))
-            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-        }
-
-        fun addSegmentedRow(label: String, options: List<String>, curIdx: Int, onPick: (Int) -> Unit) {
+        fun addSegmentedRow(parent: LinearLayout, label: String, options: List<String>, curIdx: Int, onPick: (Int) -> Unit) {
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(COLOR_CARD)
-                setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 12), dp(ctx, 9))
-                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                    bottomMargin = dp(ctx, 5)
-                }
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 5) }
             }
             row.addView(TextView(ctx).apply {
                 text = label
                 setTextColor(COLOR_TEXT)
-                textSize = 12.5f
-                typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                textSize = 12f
                 layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             })
-            val seg = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
+            val seg = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
             val btns = mutableListOf<TextView>()
             options.forEachIndexed { idx, opt ->
                 val tv = TextView(ctx).apply {
                     text = opt
-                    textSize = 11f
+                    textSize = 10.5f
                     gravity = Gravity.CENTER
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6))
+                    setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
                     setTextColor(if (idx == curIdx) COLOR_DARK_TEXT else COLOR_TEXT)
                     setBackgroundResource(if (idx == curIdx) R.drawable.ats_btn_amber else R.drawable.ats_btn_glass)
-                    layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                        if (idx > 0) marginStart = dp(ctx, 4)
-                    }
+                    layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (idx > 0) marginStart = dp(ctx, 4) }
                     setOnClickListener {
                         onPick(idx)
                         btns.forEachIndexed { bIdx, b ->
@@ -221,39 +473,37 @@ object AtsUiKit {
                 seg.addView(tv)
             }
             row.addView(seg)
-            contentArea.addView(row)
+            parent.addView(row)
         }
 
-        fun addSliderRow(label: String, minV: Int, maxV: Int, cur: Int, fmt: (Int) -> String, onSet: (Int) -> Unit) {
+        fun addSliderRow(parent: LinearLayout, label: String, minV: Int, maxV: Int, cur: Int, fmt: (Int) -> String, onSet: (Int) -> Unit) {
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(COLOR_CARD)
-                setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 12), dp(ctx, 9))
-                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                    bottomMargin = dp(ctx, 5)
-                }
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 5) }
             }
             row.addView(TextView(ctx).apply {
                 text = label
                 setTextColor(COLOR_TEXT)
-                textSize = 12.5f
-                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.45f)
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.44f)
             })
             val right = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.55f)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.56f)
             }
             val valTv = TextView(ctx).apply {
                 text = fmt(cur)
                 setTextColor(COLOR_ACCENT)
-                textSize = 12f
+                textSize = 11.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 gravity = Gravity.END
                 layoutParams = LinearLayout.LayoutParams(dp(ctx, 56), WRAP_CONTENT)
             }
-            val bar = SeekBar(ctx).apply {
+            right.addView(SeekBar(ctx).apply {
                 max = maxV - minV
                 progress = (cur - minV).coerceIn(0, max)
                 progressTintList = ColorStateList.valueOf(COLOR_ACCENT)
@@ -268,37 +518,26 @@ object AtsUiKit {
                     override fun onStartTrackingTouch(s: SeekBar?) {}
                     override fun onStopTrackingTouch(s: SeekBar?) {}
                 })
-            }
-            right.addView(bar)
+            })
             right.addView(valTv)
             row.addView(right)
-            contentArea.addView(row)
+            parent.addView(row)
         }
 
-        fun addToggleRow(label: String, subtitle: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+        fun addToggleRow(parent: LinearLayout, label: String, subtitle: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(COLOR_CARD)
-                setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 12), dp(ctx, 9))
-                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                    bottomMargin = dp(ctx, 5)
-                }
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 5) }
             }
             val left = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             }
-            left.addView(TextView(ctx).apply {
-                text = label
-                setTextColor(COLOR_TEXT)
-                textSize = 12.5f
-            })
-            left.addView(TextView(ctx).apply {
-                text = subtitle
-                setTextColor(COLOR_MUTED)
-                textSize = 10.5f
-            })
+            left.addView(TextView(ctx).apply { text = label; setTextColor(COLOR_TEXT); textSize = 12f })
+            left.addView(TextView(ctx).apply { text = subtitle; setTextColor(COLOR_MUTED); textSize = 10f })
             row.addView(left)
             row.addView(Switch(ctx).apply {
                 isChecked = checked
@@ -309,90 +548,137 @@ object AtsUiKit {
                     onToggle(isChecked)
                 }
             })
-            contentArea.addView(row)
+            parent.addView(row)
         }
 
-        fun renderTab(idx: Int) {
-            activeTab = idx
-            tabViews.forEachIndexed { tIdx, tv ->
-                tv.setBackgroundResource(if (tIdx == idx) R.drawable.ats_tab_active else R.drawable.ats_tab_inactive)
-                tv.setTextColor(if (tIdx == idx) COLOR_ACCENT else COLOR_MUTED)
-            }
-            contentArea.removeAllViews()
+        lateinit var showHub: () -> Unit
+
+        fun showCategory(idx: Int) {
+            container.removeAllViews()
+            onTitleChanged?.invoke("OPTIONS  •  ${cats[idx].first.uppercase()}")
             val resOpts = listOf(75, 85, 100)
-            val secOpts = listOf(1, 2, 4)
+            val secOpts = listOf(1, 2, 4, 6)
             val fpsOpts = listOf(30, 45, 60)
             val aiOpts = listOf(0, 4, 6, 10)
             when (idx) {
-                0 -> { // GRAPHICS
-                    addSegmentedRow("Graphics Preset", listOf("Low", "Medium", "High"), prefs.preset.coerceIn(0, 2)) { prefs.preset = it }
-                    addSegmentedRow("Resolution Scale", resOpts.map { "$it%" }, resOpts.indexOfFirst { it >= prefs.resScale }.coerceAtLeast(0)) { prefs.resScale = resOpts[it] }
-                    addSegmentedRow("Draw Distance", secOpts.map { "$it sec" }, secOpts.indexOfFirst { it >= prefs.sectorLimit }.coerceAtLeast(0)) { prefs.sectorLimit = secOpts[it] }
-                    addSegmentedRow("FPS Target", fpsOpts.map { "$it" }, fpsOpts.indexOfFirst { it >= prefs.fpsTarget }.coerceAtLeast(0)) { prefs.fpsTarget = fpsOpts[it] }
-                    addToggleRow("Show Debug Telemetry HUD", "Display FPS, draw count, tris, and coordinates while driving", prefs.debugHud) { prefs.debugHud = it }
+                0 -> { // Graphics
+                    addSegmentedRow(container, "Graphics Preset", listOf("Low", "Medium", "High", "Ultra"), prefs.preset.coerceIn(0, 3)) { prefs.preset = it }
+                    addSegmentedRow(container, "Resolution Scale", resOpts.map { "$it%" }, resOpts.indexOfFirst { it >= prefs.resScale }.coerceAtLeast(0)) { prefs.resScale = resOpts[it] }
+                    addSegmentedRow(container, "Draw Distance", secOpts.map { "$it sec" }, secOpts.indexOfFirst { it >= prefs.sectorLimit }.coerceAtLeast(0)) { prefs.sectorLimit = secOpts[it] }
+                    addSegmentedRow(container, "FPS Target", fpsOpts.map { "$it" }, fpsOpts.indexOfFirst { it >= prefs.fpsTarget }.coerceAtLeast(0)) { prefs.fpsTarget = fpsOpts[it] }
+                    addToggleRow(container, "Show Debug Telemetry HUD", "Show FPS, draw count, tris, and missing textures beside Route Advisor", prefs.debugHud) { prefs.debugHud = it }
                 }
-                1 -> { // AUDIO
-                    addToggleRow("Mute Master Audio", "Disable menu music and gapless engine loop", prefs.audioMuted) {
+                1 -> { // Audio
+                    addToggleRow(container, "Mute Master Audio", "Disable menu music and gapless engine loop", prefs.audioMuted) {
                         prefs.audioMuted = it
                         onAudioChanged?.invoke()
                     }
-                    addSliderRow("Engine / Music Volume", 0, 100, (prefs.engineVolume * 100).roundToInt(), { "$it%" }) {
+                    addSliderRow(container, "Engine / Master Volume", 0, 100, (prefs.engineVolume * 100).roundToInt(), { "$it%" }) {
                         prefs.engineVolume = it / 100f
                         onAudioChanged?.invoke()
                     }
+                    addSliderRow(container, "Ambient / Music Volume", 0, 100, (prefs.ambientVolume * 100).roundToInt(), { "$it%" }) {
+                        prefs.ambientVolume = it / 100f
+                        onAudioChanged?.invoke()
+                    }
                 }
-                2 -> { // CONTROLS
-                    addSliderRow("Steering Sensitivity", 40, 180, (prefs.steerSens * 100).roundToInt(), { String.format("%.2fx", it / 100f) }) { prefs.steerSens = it / 100f }
-                    addSliderRow("Camera FOV", 50, 85, prefs.fovDeg.roundToInt(), { "$it°" }) { prefs.fovDeg = it.toFloat() }
-                    contentArea.addView(makeScsRow(ctx, "Touch Controls", "LEFT / RIGHT steer on left, BRAKE / GAS pedals on right", "ACTIVE"))
+                2 -> { // Gameplay
+                    addSegmentedRow(container, "AI Traffic Density", aiOpts.map { "$it cars" }, aiOpts.indexOfFirst { it >= prefs.aiCount }.coerceAtLeast(0)) { prefs.aiCount = aiOpts[it] }
+                    container.addView(makeScsRow(ctx, "Home Garage", "Primary hub city for trucks & relocation", prefs.homeGarage.replace('_', ' ').uppercase()))
+                    container.addView(makeScsRow(ctx, "Active Start City", "Used when launching Free Roam or Quick Jobs", prefs.selectedCity.ifBlank { "nogales" }.replace('_', ' ').uppercase()))
+                    container.addView(makeScsRow(ctx, "Active Truck", "Selected rig in world and showcase", prefs.selectedTruck.replace('_', ' ').uppercase()))
                 }
-                3 -> { // GAMEPLAY
-                    addSegmentedRow("AI Traffic Density", aiOpts.map { "$it cars" }, aiOpts.indexOfFirst { it >= prefs.aiCount }.coerceAtLeast(0)) { prefs.aiCount = aiOpts[it] }
-                    contentArea.addView(makeScsRow(ctx, "Active Start City", "Used when launching Quick Jobs or Free Roam", prefs.selectedCity.replace('_', ' ').uppercase()))
-                    contentArea.addView(makeScsRow(ctx, "Active Truck", "Displayed in 3D Desktop Showcase and driving view", prefs.selectedTruck.replace('_', ' ').uppercase()))
+                3 -> { // Controls
+                    addSliderRow(container, "Steering Sensitivity", 40, 180, (prefs.steerSens * 100).roundToInt(), { String.format("%.2fx", it / 100f) }) { prefs.steerSens = it / 100f }
+                    addSliderRow(container, "Camera FOV", 50, 85, prefs.fovDeg.roundToInt(), { "$it°" }) { prefs.fovDeg = it.toFloat() }
+                    addSliderRow(container, "Cab Seat Height", -25, 25, (prefs.cabSeatHeight * 100).roundToInt(), { "${it} cm" }) { prefs.cabSeatHeight = it / 100f }
+                    addSliderRow(container, "Cab View Pitch", -12, 12, prefs.cabSeatPitch.roundToInt(), { "$it°" }) { prefs.cabSeatPitch = it.toFloat() }
                 }
-                4 -> { // DIAGNOSTICS
-                    contentArea.addView(makeScsRow(ctx, "Game Archive Directory", prefs.gameDir.ifBlank { "Not configured" }))
-                    contentArea.addView(makeScsRow(ctx, "Active Profile Balance", "ATS 1.32 compatible save", "\$${prefs.balanceUsd}"))
+                4 -> { // Keys & Buttons
+                    container.addView(makeScsRow(ctx, "Steering Buttons", "Bottom-left sculpted Left / Right touch controls", "ACTIVE"))
+                    container.addView(makeScsRow(ctx, "Throttle / Brake Pedals", "Bottom-right vertical Gas & Brake pedals", "ACTIVE"))
+                    container.addView(makeScsRow(ctx, "Transmission Shifter", "Vertical D / N / R selector & Parking Brake (P)", "ACTIVE"))
+                    container.addView(makeScsRow(ctx, "Turn Signals & Hazard", "Left (<), Right (>), and Hazard (!) toggles", "ACTIVE"))
+                    container.addView(makeScsRow(ctx, "Camera Switch", "Top-right button cycles CHASE / CAB / FREE", "ACTIVE"))
+                    container.addView(makeScsRow(ctx, "Route Advisor Toggle", "Top-right ◎ button cycles Full / Compact / Hidden", "ACTIVE"))
+                }
+                5 -> { // Diagnostics
+                    container.addView(makeScsRow(ctx, "Game Archive Directory", prefs.gameDir.ifBlank { "Not configured — tap to AUTO-FIND or SET PATH" }, "CHANGE") {
+                        showGameDirModal(ctx, prefs) { newPath ->
+                            onGameDirChanged?.invoke(newPath)
+                            showCategory(5)
+                        }
+                    })
+                    container.addView(makeScsRow(ctx, "Active Profile Balance", "Driver: ${prefs.profileName}", "\$${prefs.balanceUsd}"))
                     if (onCopyReport != null) {
-                        contentArea.addView(makeScsRow(ctx, "Copy Report", "Copy hardware & ATS 1.32 format inspection summary to clipboard", "COPY") {
-                            onCopyReport()
-                        })
+                        container.addView(makeScsRow(ctx, "Copy Report", "Copy hardware & ATS 1.32 format inspection summary to clipboard", "COPY") { onCopyReport() })
                     }
                     if (onOpenDiagnostics != null) {
-                        contentArea.addView(makeScsRow(ctx, "Inspect & Parse 1.32 Formats", "Open archive browser, fixture exporter & full format log", "OPEN") {
-                            onOpenDiagnostics()
-                        })
+                        container.addView(makeScsRow(ctx, "Inspect & Parse 1.32 Formats", "Open archive browser, fixture exporter & full format log", "OPEN") { onOpenDiagnostics() })
                     }
                 }
             }
+            val bar = makeActionBar(ctx, secondaryText = "HUB", onSecondary = { showHub() }, primaryText = "APPLY", onPrimary = {
+                onApply()
+                onClose()
+            })
+            if (footer != null) setFooter(footer, bar) else container.addView(bar)
         }
 
-        container.removeAllViews()
-        val tabBar = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 38))
-        }
-        tabs.forEachIndexed { idx, label ->
-            val tv = TextView(ctx).apply {
-                text = label
-                textSize = 10.5f
-                gravity = Gravity.CENTER
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)
-                setOnClickListener { renderTab(idx) }
+        showHub = {
+            container.removeAllViews()
+            onTitleChanged?.invoke("OPTIONS")
+            for (r in 0..1) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 8) }
+                }
+                for (c in 0..2) {
+                    val idx = r * 3 + c
+                    val (title, icon, sub) = cats[idx]
+                    val tile = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER
+                        setBackgroundResource(R.drawable.ats_row_bg)
+                        setPadding(dp(ctx, 10), dp(ctx, 14), dp(ctx, 10), dp(ctx, 14))
+                        layoutParams = LinearLayout.LayoutParams(0, dp(ctx, 108), 1f).apply {
+                            if (c > 0) marginStart = dp(ctx, 8)
+                        }
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { showCategory(idx) }
+                        val bmp = loadUiIcon(ctx, icon)
+                        if (bmp != null) {
+                            addView(ImageView(ctx).apply {
+                                setImageBitmap(bmp)
+                                scaleType = ImageView.ScaleType.FIT_CENTER
+                                layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34)).apply { bottomMargin = dp(ctx, 6) }
+                            })
+                        }
+                        addView(TextView(ctx).apply {
+                            text = title.uppercase()
+                            setTextColor(COLOR_ACCENT)
+                            textSize = 11.5f
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            gravity = Gravity.CENTER
+                        })
+                        addView(TextView(ctx).apply {
+                            text = sub
+                            setTextColor(COLOR_MUTED)
+                            textSize = 9.5f
+                            gravity = Gravity.CENTER
+                            maxLines = 2
+                            setPadding(dp(ctx, 2), dp(ctx, 2), dp(ctx, 2), 0)
+                        })
+                    }
+                    row.addView(tile)
+                }
+                container.addView(row)
             }
-            tabViews.add(tv)
-            tabBar.addView(tv)
+            val bar = makeActionBar(ctx, secondaryText = null, onSecondary = null, primaryText = "CLOSE", onPrimary = onClose)
+            if (footer != null) setFooter(footer, bar) else container.addView(bar)
         }
-        container.addView(tabBar)
-        container.addView(contentArea)
-        container.addView(makeDivider(ctx))
-        container.addView(makeActionBar(ctx, secondaryText = "BACK", onSecondary = onClose, primaryText = "APPLY", onPrimary = {
-            onApply()
-            onClose()
-        }))
-        renderTab(activeTab)
+        showHub()
     }
 
     // --- Split-Panel ATS 1.32 Job Market ---
@@ -403,28 +689,27 @@ object AtsUiKit {
         includeFreeRoam: Boolean,
         onTakeJob: (Int) -> Unit,
         onBack: () -> Unit,
+        footer: LinearLayout? = null,
     ) {
         container.removeAllViews()
         var selectedIdx = if (jobs.isNotEmpty()) 0 else -1
 
         val split = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 250))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 230))
         }
         val listWrap = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         }
         val listScroll = ScrollView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.56f).apply {
-                marginEnd = dp(ctx, 10)
-            }
+            layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.56f).apply { marginEnd = dp(ctx, 10) }
             addView(listWrap)
         }
         val detail = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COLOR_CARD_DARK)
-            setPadding(dp(ctx, 14), dp(ctx, 14), dp(ctx, 14), dp(ctx, 14))
+            setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
             layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.44f)
         }
 
@@ -434,18 +719,8 @@ object AtsUiKit {
             rowViews.forEachIndexed { rIdx, v -> v.isSelected = (rIdx == idx) }
             detail.removeAllViews()
             if (idx < 0 || idx >= jobs.size) {
-                detail.addView(TextView(ctx).apply {
-                    text = "FREE ROAM"
-                    setTextColor(COLOR_ACCENT)
-                    textSize = 15f
-                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                })
-                detail.addView(TextView(ctx).apply {
-                    text = "Drive freely without an attached trailer."
-                    setTextColor(COLOR_MUTED)
-                    textSize = 12f
-                    setPadding(0, dp(ctx, 6), 0, 0)
-                })
+                detail.addView(TextView(ctx).apply { text = "FREE ROAM"; setTextColor(COLOR_ACCENT); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+                detail.addView(TextView(ctx).apply { text = "Drive freely without an attached trailer."; setTextColor(COLOR_MUTED); textSize = 11.5f; setPadding(0, dp(ctx, 6), 0, 0) })
                 return
             }
             val p = jobs[idx]
@@ -454,35 +729,15 @@ object AtsUiKit {
             val dist = p[2].toFloatOrNull() ?: 1f
             val payout = p[3].toFloatOrNull() ?: 0f
             val rate = if (dist > 0f) String.format("\$%.2f / mi", payout / dist) else "--"
-            detail.addView(TextView(ctx).apply {
-                text = cargo.uppercase()
-                setTextColor(COLOR_TEXT)
-                textSize = 15f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            })
-            detail.addView(TextView(ctx).apply {
-                text = route
-                setTextColor(COLOR_ACCENT)
-                textSize = 12.5f
-                setPadding(0, dp(ctx, 4), 0, dp(ctx, 10))
-            })
+            detail.addView(TextView(ctx).apply { text = cargo.uppercase(); setTextColor(COLOR_TEXT); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+            detail.addView(TextView(ctx).apply { text = route; setTextColor(COLOR_ACCENT); textSize = 12f; setPadding(0, dp(ctx, 3), 0, dp(ctx, 8)) })
             detail.addView(makeDivider(ctx))
             fun kv(k: String, v: String) {
                 detail.addView(LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, dp(ctx, 8), 0, 0)
-                    addView(TextView(ctx).apply {
-                        text = k
-                        setTextColor(COLOR_MUTED)
-                        textSize = 12f
-                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-                    })
-                    addView(TextView(ctx).apply {
-                        text = v
-                        setTextColor(COLOR_TEXT)
-                        textSize = 12f
-                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    })
+                    setPadding(0, dp(ctx, 6), 0, 0)
+                    addView(TextView(ctx).apply { text = k; setTextColor(COLOR_MUTED); textSize = 11.5f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+                    addView(TextView(ctx).apply { text = v; setTextColor(COLOR_TEXT); textSize = 11.5f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
                 })
             }
             kv("Distance", "${p[2]} mi")
@@ -496,27 +751,25 @@ object AtsUiKit {
             val dist = p[2].toFloatOrNull() ?: 1f
             val payout = p[3].toFloatOrNull() ?: 0f
             val sub = "${p[1]}  •  ${p[2]} mi  •  ${if (dist > 0f) String.format("\$%.0f/mi", payout / dist) else ""}"
-            val row = makeScsRow(ctx, cargo, sub, "\$${p[3]}", selected = idx == 0, iconName = "ico_job.png") {
-                renderDetail(idx)
-            }
+            val row = makeScsRow(ctx, cargo, sub, "\$${p[3]}", selected = idx == 0, iconName = "ico_job.png") { renderDetail(idx) }
             rowViews.add(row)
             listWrap.addView(row)
         }
         split.addView(listScroll)
         split.addView(detail)
         container.addView(split)
-        container.addView(makeDivider(ctx))
-        container.addView(makeActionBar(
+        val bar = makeActionBar(
             ctx,
             secondaryText = if (includeFreeRoam) "FREE ROAM" else "BACK",
             onSecondary = { if (includeFreeRoam) onTakeJob(-1) else onBack() },
             primaryText = "TAKE JOB",
             onPrimary = { onTakeJob(selectedIdx) },
-        ))
+        )
+        if (footer != null) setFooter(footer, bar) else container.addView(bar)
         renderDetail(selectedIdx)
     }
 
-    // --- Split-Panel ATS 1.32 Truck Manager / Dealer ---
+    // --- Split-Panel ATS 1.32 Truck Manager (separate from 3D Vehicle Browser) ---
     fun buildTruckManagerPanel(
         ctx: Context,
         container: LinearLayout,
@@ -525,27 +778,28 @@ object AtsUiKit {
         garageCity: String,
         onSelectTruck: (String) -> Unit,
         onBack: () -> Unit,
+        footer: LinearLayout? = null,
+        onRelocate: ((String) -> Unit)? = null,
+        onOpenShowroom: ((String) -> Unit)? = null,
     ) {
         container.removeAllViews()
         var currentId = selectedTruckId
         val split = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 240))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 220))
         }
         val listWrap = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         }
         val listScroll = ScrollView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.54f).apply {
-                marginEnd = dp(ctx, 10)
-            }
+            layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.54f).apply { marginEnd = dp(ctx, 10) }
             addView(listWrap)
         }
         val detail = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COLOR_CARD_DARK)
-            setPadding(dp(ctx, 14), dp(ctx, 14), dp(ctx, 14), dp(ctx, 14))
+            setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
             layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 0.46f)
         }
 
@@ -558,45 +812,33 @@ object AtsUiKit {
                 detail.addView(ImageView(ctx).apply {
                     setImageBitmap(bmp)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 56), dp(ctx, 40)).apply {
-                        bottomMargin = dp(ctx, 8)
-                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 52), dp(ctx, 36)).apply { bottomMargin = dp(ctx, 6) }
                 })
             }
-            detail.addView(TextView(ctx).apply {
-                text = name.uppercase()
-                setTextColor(COLOR_TEXT)
-                textSize = 15f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            })
-            detail.addView(TextView(ctx).apply {
-                text = if (id == selectedTruckId) "ACTIVE RIG" else "AVAILABLE IN DEALER / GARAGE"
-                setTextColor(COLOR_ACCENT)
-                textSize = 11f
-                setPadding(0, dp(ctx, 2), 0, dp(ctx, 10))
-            })
+            detail.addView(TextView(ctx).apply { text = name.uppercase(); setTextColor(COLOR_TEXT); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+            detail.addView(TextView(ctx).apply { text = if (id == selectedTruckId) "ACTIVE RIG" else "OWNED — PARKED IN GARAGE"; setTextColor(COLOR_ACCENT); textSize = 10.5f; setPadding(0, dp(ctx, 2), 0, dp(ctx, 8)) })
             detail.addView(makeDivider(ctx))
             for ((k, v) in listOf(
                 "Chassis" to "6x4 Long Sleeper",
                 "Engine" to "455–600 HP Diesel",
-                "Home Garage" to garageCity.replace('_', ' ').replaceFirstChar { it.uppercase() },
+                "Home Garage" to garageCity.ifBlank { "nogales" }.replace('_', ' ').replaceFirstChar { it.uppercase() },
                 "Status" to if (id == selectedTruckId) "Assigned" else "Ready to Drive",
             )) {
                 detail.addView(LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, dp(ctx, 7), 0, 0)
-                    addView(TextView(ctx).apply {
-                        text = k
-                        setTextColor(COLOR_MUTED)
-                        textSize = 12f
-                        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-                    })
-                    addView(TextView(ctx).apply {
-                        text = v
-                        setTextColor(COLOR_TEXT)
-                        textSize = 12f
-                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    })
+                    setPadding(0, dp(ctx, 5), 0, 0)
+                    addView(TextView(ctx).apply { text = k; setTextColor(COLOR_MUTED); textSize = 11.5f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+                    addView(TextView(ctx).apply { text = v; setTextColor(COLOR_TEXT); textSize = 11.5f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+                })
+            }
+            if (onOpenShowroom != null) {
+                detail.addView(Button(ctx).apply {
+                    text = "INSPECT IN 3D"
+                    setTextColor(COLOR_TEXT)
+                    textSize = 10f
+                    setBackgroundResource(R.drawable.ats_btn_glass)
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 30)).apply { topMargin = dp(ctx, 10) }
+                    setOnClickListener { onOpenShowroom(currentId) }
                 })
             }
         }
@@ -605,7 +847,7 @@ object AtsUiKit {
             val row = makeScsRow(
                 ctx,
                 name,
-                if (id == selectedTruckId) "Active truck" else "Tap to inspect specs",
+                if (id == selectedTruckId) "Active truck" else "Tap to manage",
                 if (id == selectedTruckId) "ACTIVE" else null,
                 selected = id == selectedTruckId,
                 iconName = "ico_truckmgr.png",
@@ -616,15 +858,48 @@ object AtsUiKit {
         split.addView(listScroll)
         split.addView(detail)
         container.addView(split)
-        container.addView(makeDivider(ctx))
-        container.addView(makeActionBar(ctx, secondaryText = "BACK", onSecondary = onBack, primaryText = "DRIVE IT", onPrimary = {
-            onSelectTruck(currentId)
-        }))
+        val bar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            addView(Button(ctx).apply {
+                text = "BACK"
+                setTextColor(COLOR_TEXT)
+                textSize = 11f
+                setBackgroundResource(R.drawable.ats_btn_glass)
+                setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(ctx, 34)).apply { marginEnd = dp(ctx, 6) }
+                setOnClickListener { onBack() }
+            })
+            if (onRelocate != null) {
+                addView(Button(ctx).apply {
+                    text = "RELOCATE"
+                    setTextColor(COLOR_TEXT)
+                    textSize = 11f
+                    setBackgroundResource(R.drawable.ats_btn_glass)
+                    setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
+                    layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(ctx, 34)).apply { marginEnd = dp(ctx, 6) }
+                    setOnClickListener { onRelocate(currentId) }
+                })
+            }
+            addView(Button(ctx).apply {
+                text = "DRIVE THIS TRUCK"
+                setTextColor(COLOR_DARK_TEXT)
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setBackgroundResource(R.drawable.ats_btn_amber)
+                setPadding(dp(ctx, 18), 0, dp(ctx, 18), 0)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(ctx, 34))
+                setOnClickListener { onSelectTruck(currentId) }
+            })
+        }
+        if (footer != null) setFooter(footer, bar) else container.addView(bar)
         val first = trucks.firstOrNull { it.first == selectedTruckId } ?: trucks.firstOrNull()
         if (first != null) renderDetail(first.first, first.second)
     }
 
-    // --- Full-Screen ATS 1.32 World Map (def/map_data.sii olive/amber/red styling + zoom +/-) ---
+    // --- Real-Coordinate ATS 1.32 World Map (West-East / North-South X,Z + MST highway graph) ---
     fun buildWorldMapPanel(
         ctx: Context,
         container: LinearLayout,
@@ -632,68 +907,134 @@ object AtsUiKit {
         selectedCity: String,
         onFastTravel: (String) -> Unit,
         onBack: () -> Unit,
+        footer: LinearLayout? = null,
+        cityPoints: List<CityPoint>? = null,
     ) {
         container.removeAllViews()
-        var pickedCity = selectedCity.ifBlank { cities.firstOrNull() ?: "nogales" }
+        val ptsInput: List<CityPoint> = cityPoints?.takeIf { it.isNotEmpty() }
+            ?: cities.mapIndexed { i, n -> CityPoint(n, (i % 6) * 10000f, (i / 6) * 10000f, false) }
+        var pickedCity = selectedCity.ifBlank { ptsInput.firstOrNull()?.name ?: "nogales" }
         var zoom = 1.0f
+
+        // Compute Prim's MST over real (X, Z) coordinates so there are NO criss-crossing spiderweb lines.
+        val edges = mutableListOf<Pair<Int, Int>>()
+        if (ptsInput.size >= 2) {
+            val inTree = BooleanArray(ptsInput.size)
+            inTree[0] = true
+            for (step in 1 until ptsInput.size) {
+                var bestU = -1
+                var bestV = -1
+                var bestD = Float.MAX_VALUE
+                for (u in ptsInput.indices) {
+                    if (!inTree[u]) continue
+                    for (v in ptsInput.indices) {
+                        if (inTree[v]) continue
+                        val d = kotlin.math.hypot(ptsInput[u].x - ptsInput[v].x, ptsInput[u].z - ptsInput[v].z)
+                        if (d < bestD) {
+                            bestD = d; bestU = u; bestV = v
+                        }
+                    }
+                }
+                if (bestV >= 0) {
+                    inTree[bestV] = true
+                    edges.add(bestU to bestV)
+                }
+            }
+        }
+
+        val hasReal = ptsInput.any { it.hasCoords }
+        val minX = ptsInput.minOfOrNull { it.x } ?: 0f
+        val maxX = ptsInput.maxOfOrNull { it.x } ?: 1f
+        val minZ = ptsInput.minOfOrNull { it.z } ?: 0f
+        val maxZ = ptsInput.maxOfOrNull { it.z } ?: 1f
+        val spanX = (maxX - minX).coerceAtLeast(1f)
+        val spanZ = (maxZ - minZ).coerceAtLeast(1f)
 
         val mapCanvas = object : View(ctx) {
             private val bg = Paint().apply { color = Color.parseColor("#464438") }
-            private val grid = Paint().apply { color = Color.parseColor("#525042"); strokeWidth = 1.5f }
-            private val hwyBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#24231E"); strokeWidth = 10f; strokeCap = Paint.Cap.ROUND }
-            private val hwy = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EEB834"); strokeWidth = 5.5f; strokeCap = Paint.Cap.ROUND }
-            private val local = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#AAA89E"); strokeWidth = 2.6f; strokeCap = Paint.Cap.ROUND }
+            private val grid = Paint().apply { color = Color.parseColor("#2A6E6B58"); strokeWidth = 1.2f }
+            private val hwyBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22211C"); strokeWidth = 7f; strokeCap = Paint.Cap.ROUND }
+            private val hwy = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EEB834"); strokeWidth = 3.8f; strokeCap = Paint.Cap.ROUND }
             private val route = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E42A22"); strokeWidth = 4.2f; strokeCap = Paint.Cap.ROUND }
             private val pin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5") }
+            private val pinCur = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5BC0EB") }
             private val pinSel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT }
-            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5"); textSize = 18f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
-            private val txtSel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT; textSize = 20f; isFakeBoldText = true }
+            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5"); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); setShadowLayer(2f, 0f, 1f, Color.BLACK) }
+            private val txtSel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT; textSize = 16f; isFakeBoldText = true; setShadowLayer(2f, 0f, 1f, Color.BLACK) }
+            private val compassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#B0FFFFFF"); textSize = 13f; isFakeBoldText = true }
 
             override fun onDraw(c: Canvas) {
                 val w = width.toFloat()
                 val h = height.toFloat()
                 c.drawRect(0f, 0f, w, h, bg)
-                val step = 64f * zoom
+                val step = 52f * zoom
                 var gx = 0f
                 while (gx < w) { c.drawLine(gx, 0f, gx, h, grid); gx += step }
                 var gy = 0f
                 while (gy < h) { c.drawLine(0f, gy, w, gy, grid); gy += step }
 
+                val padX = 52f
+                val padY = 26f
+                val availW = (w - padX * 2f).coerceAtLeast(10f)
+                val availH = (h - padY * 2f).coerceAtLeast(10f)
+                // Preserve real West-to-East / North-to-South aspect ratio
+                val baseScale = minOf(availW / spanX, availH / spanZ) * zoom
                 val cx = w * 0.5f
                 val cy = h * 0.5f
-                val pts = cities.mapIndexed { idx, name ->
-                    val ang = idx * 2.39996f
-                    val rad = (60f + (idx % 5) * 44f) * zoom
-                    val px = (cx + cos(ang) * rad * 1.45f).coerceIn(48f, w - 48f)
-                    val py = (cy + sin(ang) * rad * 0.85f).coerceIn(32f, h - 32f)
-                    Triple(name, px, py)
+                val midX = (minX + maxX) * 0.5f
+                val midZ = (minZ + maxZ) * 0.5f
+
+                val screenPts = ptsInput.map { cp ->
+                    val px = (cx + (cp.x - midX) * baseScale).coerceIn(22f, w - 22f)
+                    val py = (cy + (cp.z - midZ) * baseScale).coerceIn(18f, h - 18f)
+                    Triple(cp.name, px, py)
                 }
-                for (i in 0 until pts.size - 1) {
-                    val (_, x0, y0) = pts[i]
-                    val (_, x1, y1) = pts[i + 1]
-                    if (i % 3 == 0) {
-                        c.drawLine(x0, y0, x1, y1, hwyBorder)
-                        c.drawLine(x0, y0, x1, y1, hwy)
-                    } else {
-                        c.drawLine(x0, y0, x1, y1, local)
+
+                // Draw clean MST highway backbone (no spiderweb!)
+                for ((u, v) in edges) {
+                    val (_, x0, y0) = screenPts[u]
+                    val (_, x1, y1) = screenPts[v]
+                    c.drawLine(x0, y0, x1, y1, hwyBorder)
+                }
+                for ((u, v) in edges) {
+                    val (_, x0, y0) = screenPts[u]
+                    val (_, x1, y1) = screenPts[v]
+                    c.drawLine(x0, y0, x1, y1, hwy)
+                }
+
+                val curPt = screenPts.firstOrNull { it.first == selectedCity }
+                val destPt = screenPts.firstOrNull { it.first == pickedCity }
+                if (curPt != null && destPt != null && curPt.first != destPt.first) {
+                    c.drawLine(curPt.second, curPt.third, destPt.second, destPt.third, route)
+                }
+
+                // Draw city pins and non-overlapping labels (prioritize selected & current)
+                val drawnLabels = mutableListOf<android.graphics.RectF>()
+                val order = screenPts.indices.sortedByDescending {
+                    val n = screenPts[it].first
+                    if (n == pickedCity) 2 else if (n == selectedCity) 1 else 0
+                }
+                for (idx in order) {
+                    val (name, px, py) = screenPts[idx]
+                    val isSel = name == pickedCity
+                    val isCur = name == selectedCity
+                    c.drawCircle(px, py, if (isSel) 7f else if (isCur) 5.5f else 4f, if (isSel) pinSel else if (isCur) pinCur else pin)
+                    val nice = name.replace('_', ' ').split(' ').joinToString(" ") { w2 -> w2.replaceFirstChar { it.uppercase() } }
+                    val pObj = if (isSel) txtSel else txt
+                    val tw = pObj.measureText(nice)
+                    val box = android.graphics.RectF(px + 6f, py - 12f, px + 8f + tw, py + 5f)
+                    val overlaps = !isSel && !isCur && drawnLabels.any { android.graphics.RectF.intersects(it, box) }
+                    if (!overlaps) {
+                        c.drawText(nice, px + 7f, py + 4f, pObj)
+                        drawnLabels.add(box)
                     }
                 }
-                val startPt = pts.firstOrNull { it.first == selectedCity } ?: pts.firstOrNull()
-                val destPt = pts.firstOrNull { it.first == pickedCity }
-                if (startPt != null && destPt != null && startPt.first != destPt.first) {
-                    c.drawLine(startPt.second, startPt.third, destPt.second, destPt.third, route)
-                }
-                for ((name, px, py) in pts) {
-                    val isSel = name == pickedCity
-                    c.drawCircle(px, py, if (isSel) 7f else 4.5f, if (isSel) pinSel else pin)
-                    val nice = name.replace('_', ' ').split(' ').joinToString(" ") { w2 -> w2.replaceFirstChar { it.uppercase() } }
-                    c.drawText(nice, px + 9f, py + 5f, if (isSel) txtSel else txt)
-                }
+                c.drawText(if (hasReal) "N ▲  (Real ATS Coords)" else "N ▲", 10f, 18f, compassPaint)
             }
         }
 
         val mapWrap = FrameLayout(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 210))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(ctx, 185))
             addView(mapCanvas, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -703,16 +1044,27 @@ object AtsUiKit {
                 addView(Button(ctx).apply {
                     text = "+"
                     setTextColor(COLOR_TEXT)
+                    setPadding(0, 0, 0, 0)
                     setBackgroundResource(R.drawable.ats_btn_glass)
-                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 34)).apply { bottomMargin = dp(ctx, 4) }
-                    setOnClickListener { zoom = (zoom * 1.2f).coerceAtMost(2.2f); mapCanvas.invalidate() }
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 30)).apply { bottomMargin = dp(ctx, 4) }
+                    setOnClickListener { zoom = (zoom * 1.25f).coerceAtMost(3.2f); mapCanvas.invalidate() }
                 })
                 addView(Button(ctx).apply {
                     text = "−"
                     setTextColor(COLOR_TEXT)
+                    setPadding(0, 0, 0, 0)
                     setBackgroundResource(R.drawable.ats_btn_glass)
-                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 34))
-                    setOnClickListener { zoom = (zoom / 1.2f).coerceAtLeast(0.6f); mapCanvas.invalidate() }
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 30)).apply { bottomMargin = dp(ctx, 4) }
+                    setOnClickListener { zoom = (zoom / 1.25f).coerceAtLeast(0.7f); mapCanvas.invalidate() }
+                })
+                addView(Button(ctx).apply {
+                    text = "FIT"
+                    textSize = 9f
+                    setTextColor(COLOR_TEXT)
+                    setPadding(0, 0, 0, 0)
+                    setBackgroundResource(R.drawable.ats_btn_glass)
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 28))
+                    setOnClickListener { zoom = 1.0f; mapCanvas.invalidate() }
                 })
             })
         }
@@ -720,17 +1072,18 @@ object AtsUiKit {
 
         val cityBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(ctx, 8), 0, dp(ctx, 4))
+            setPadding(0, dp(ctx, 6), 0, dp(ctx, 4))
         }
         val cityBtns = mutableListOf<Pair<String, View>>()
-        for (cName in cities) {
+        for (cp in ptsInput) {
+            val cName = cp.name
             val nice = cName.replace('_', ' ').split(' ').joinToString(" ") { w2 -> w2.replaceFirstChar { it.uppercase() } }
             val b = TextView(ctx).apply {
                 text = nice
                 textSize = 11f
                 setTextColor(if (cName == pickedCity) COLOR_DARK_TEXT else COLOR_TEXT)
                 setBackgroundResource(if (cName == pickedCity) R.drawable.ats_btn_amber else R.drawable.ats_btn_glass)
-                setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6))
+                setPadding(dp(ctx, 11), dp(ctx, 5), dp(ctx, 11), dp(ctx, 5))
                 layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(ctx, 6) }
                 setOnClickListener {
                     pickedCity = cName
@@ -745,9 +1098,180 @@ object AtsUiKit {
             cityBar.addView(b)
         }
         container.addView(android.widget.HorizontalScrollView(ctx).apply { addView(cityBar) })
-        container.addView(makeDivider(ctx))
-        container.addView(makeActionBar(ctx, secondaryText = "BACK", onSecondary = onBack, primaryText = "FAST TRAVEL", onPrimary = {
+        val bar = makeActionBar(ctx, secondaryText = "BACK", onSecondary = onBack, primaryText = "FAST TRAVEL", onPrimary = {
             onFastTravel(pickedCity)
+        })
+        if (footer != null) setFooter(footer, bar) else container.addView(bar)
+    }
+
+    // --- Real Lightweight Working Screens Replacing ALL "Coming Soon" Stubs ---
+
+    fun buildCabinAdjustPanel(ctx: Context, container: LinearLayout, footer: LinearLayout?, prefs: GamePrefs, onClose: () -> Unit) {
+        container.removeAllViews()
+        fun addBar(label: String, minV: Int, maxV: Int, cur: Int, fmt: (Int) -> String, onSet: (Int) -> Unit) {
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(COLOR_CARD); setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 6) }
+            }
+            row.addView(TextView(ctx).apply { text = label; setTextColor(COLOR_TEXT); textSize = 12.5f; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.42f) })
+            val valTv = TextView(ctx).apply { text = fmt(cur); setTextColor(COLOR_ACCENT); textSize = 12f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); gravity = Gravity.END; layoutParams = LinearLayout.LayoutParams(dp(ctx, 56), WRAP_CONTENT) }
+            row.addView(SeekBar(ctx).apply {
+                max = maxV - minV; progress = (cur - minV).coerceIn(0, max)
+                progressTintList = ColorStateList.valueOf(COLOR_ACCENT); thumbTintList = ColorStateList.valueOf(COLOR_ACCENT)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.58f)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { val v = minV + p; valTv.text = fmt(v); onSet(v) }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            })
+            row.addView(valTv)
+            container.addView(row)
+        }
+        addBar("Seat FOV", 50, 85, prefs.fovDeg.roundToInt(), { "$it°" }) { prefs.fovDeg = it.toFloat() }
+        addBar("Seat Height", -25, 25, (prefs.cabSeatHeight * 100).roundToInt(), { "${it} cm" }) { prefs.cabSeatHeight = it / 100f }
+        addBar("View Pitch", -12, 12, prefs.cabSeatPitch.roundToInt(), { "$it°" }) { prefs.cabSeatPitch = it.toFloat() }
+        container.addView(makeScsRow(ctx, "Note", "Changes apply to your Cab camera immediately when driving.", "PERSISTED"))
+        setFooter(footer, makeActionBar(ctx, secondaryText = "RESET", onSecondary = {
+            prefs.fovDeg = 60f; prefs.cabSeatHeight = 0f; prefs.cabSeatPitch = 0f
+            buildCabinAdjustPanel(ctx, container, footer, prefs, onClose)
+        }, primaryText = "SAVE", onPrimary = onClose))
+    }
+
+    fun buildTruckUpgradesPanel(ctx: Context, container: LinearLayout, footer: LinearLayout?, prefs: GamePrefs, onClose: () -> Unit) {
+        container.removeAllViews()
+        val paints = listOf("Crimson Red", "Pacific Blue", "Desert Gold", "Graphite Black", "Arctic White")
+        val engines = listOf(455, 500, 565, 600)
+        val trans = listOf("10-Speed Manual", "12-Speed Auto", "18-Speed Heavy")
+        fun pickRow(title: String, opts: List<String>, active: String, onPick: (String) -> Unit) {
+            container.addView(TextView(ctx).apply { text = title; setTextColor(COLOR_ACCENT); textSize = 11f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); setPadding(0, dp(ctx, 6), 0, dp(ctx, 4)) })
+            val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 6) } }
+            val views = mutableListOf<TextView>()
+            for (o in opts) {
+                val tv = TextView(ctx).apply {
+                    text = o; textSize = 10.5f; gravity = Gravity.CENTER
+                    setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                    setTextColor(if (o == active) COLOR_DARK_TEXT else COLOR_TEXT)
+                    setBackgroundResource(if (o == active) R.drawable.ats_btn_amber else R.drawable.ats_btn_glass)
+                    layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(ctx, 6) }
+                    setOnClickListener {
+                        onPick(o)
+                        views.forEach { v -> val sel = v.text == o; v.setTextColor(if (sel) COLOR_DARK_TEXT else COLOR_TEXT); v.setBackgroundResource(if (sel) R.drawable.ats_btn_amber else R.drawable.ats_btn_glass) }
+                    }
+                }
+                views.add(tv); row.addView(tv)
+            }
+            container.addView(android.widget.HorizontalScrollView(ctx).apply { addView(row) })
+        }
+        pickRow("PAINT FINISH", paints, prefs.truckPaint) { prefs.truckPaint = it }
+        pickRow("ENGINE HP PRESET", engines.map { "$it HP" }, "${prefs.truckEngineHp} HP") { prefs.truckEngineHp = it.substringBefore(" ").toIntOrNull() ?: 500 }
+        pickRow("TRANSMISSION MODE", trans, prefs.truckTransmission) { prefs.truckTransmission = it }
+        setFooter(footer, makeActionBar(ctx, secondaryText = null, onSecondary = null, primaryText = "SAVE BUILD", onPrimary = onClose))
+    }
+
+    fun buildRadioPanel(ctx: Context, container: LinearLayout, footer: LinearLayout?, prefs: GamePrefs, onAudioChanged: () -> Unit, onClose: () -> Unit) {
+        container.removeAllViews()
+        val stations = listOf("Southwest Country", "Classic Rock Hwy", "Trucker Talk Radio", "Desert Ambient")
+        container.addView(makeScsRow(ctx, "Radio Power", if (prefs.radioEnabled) "Playing ${prefs.radioStation}" else "Radio muted", if (prefs.radioEnabled) "ON" else "OFF") {
+            prefs.radioEnabled = !prefs.radioEnabled; onAudioChanged()
+            buildRadioPanel(ctx, container, footer, prefs, onAudioChanged, onClose)
+        })
+        container.addView(makeScsRow(ctx, "Engine Sound", if (prefs.audioMuted) "Master audio muted" else "Gapless RPM loop active", if (prefs.audioMuted) "MUTED" else "ACTIVE") {
+            prefs.audioMuted = !prefs.audioMuted; onAudioChanged()
+            buildRadioPanel(ctx, container, footer, prefs, onAudioChanged, onClose)
+        })
+        for (st in stations) {
+            container.addView(makeScsRow(ctx, st, "ATS Online Preset", if (prefs.radioStation == st) "TUNED" else null, selected = prefs.radioStation == st, iconName = "ico_radio.png") {
+                prefs.radioStation = st; prefs.radioEnabled = true; onAudioChanged()
+                buildRadioPanel(ctx, container, footer, prefs, onAudioChanged, onClose)
+            })
+        }
+        setFooter(footer, makeActionBar(ctx, secondaryText = null, onSecondary = null, primaryText = "DONE", onPrimary = onClose))
+    }
+
+    fun buildSimpleInfoPanel(
+        ctx: Context,
+        container: LinearLayout,
+        footer: LinearLayout?,
+        rows: List<Triple<String, String, String>>,
+        primaryText: String = "CLOSE",
+        onPrimary: () -> Unit,
+        secondaryText: String? = null,
+        onSecondary: (() -> Unit)? = null,
+    ) {
+        container.removeAllViews()
+        for ((k, sub, v) in rows) {
+            container.addView(makeScsRow(ctx, k, sub, v))
+        }
+        setFooter(footer, makeActionBar(ctx, secondaryText = secondaryText, onSecondary = onSecondary, primaryText = primaryText, onPrimary = onPrimary))
+    }
+
+    fun buildBankPanel(ctx: Context, container: LinearLayout, footer: LinearLayout?, prefs: GamePrefs, onChanged: () -> Unit, onClose: () -> Unit) {
+        container.removeAllViews()
+        container.addView(makeScsRow(ctx, "Current Balance", "Available funds", "\$${prefs.balanceUsd}"))
+        container.addView(makeScsRow(ctx, "Active Loan", "4.5% APR", "\$${prefs.loanUsd}"))
+        container.addView(makeScsRow(ctx, "Take \$25,000 Loan", "Instant deposit to balance", "BORROW") {
+            prefs.balanceUsd += 25000; prefs.loanUsd += 25000; onChanged()
+            buildBankPanel(ctx, container, footer, prefs, onChanged, onClose)
+        })
+        container.addView(makeScsRow(ctx, "Repay \$10,000", "Reduce outstanding loan balance", if (prefs.loanUsd > 0 && prefs.balanceUsd >= 10000) "PAY" else "N/A") {
+            if (prefs.loanUsd > 0 && prefs.balanceUsd >= 10000) {
+                val pay = minOf(10000, prefs.loanUsd)
+                prefs.loanUsd -= pay; prefs.balanceUsd -= pay; onChanged()
+                buildBankPanel(ctx, container, footer, prefs, onChanged, onClose)
+            }
+        })
+        setFooter(footer, makeActionBar(ctx, secondaryText = null, onSecondary = null, primaryText = "CLOSE", onPrimary = onClose))
+    }
+
+    fun buildSaveLoadPanel(ctx: Context, container: LinearLayout, footer: LinearLayout?, prefs: GamePrefs, onChanged: () -> Unit, onClose: () -> Unit) {
+        container.removeAllViews()
+        for (slot in 1..3) {
+            val summary = prefs.slotSummary(slot) ?: "Empty Slot"
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.ats_row_bg); setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 6) }
+            }
+            val left = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+            left.addView(TextView(ctx).apply { text = "SLOT $slot"; setTextColor(COLOR_ACCENT); textSize = 12f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+            left.addView(TextView(ctx).apply { text = summary; setTextColor(COLOR_MUTED); textSize = 10.5f })
+            row.addView(left)
+            row.addView(Button(ctx).apply {
+                text = "SAVE"; textSize = 10f; setTextColor(COLOR_DARK_TEXT); setBackgroundResource(R.drawable.ats_btn_amber)
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 64), dp(ctx, 30)).apply { marginEnd = dp(ctx, 6) }
+                setOnClickListener { prefs.saveSlot(slot); onChanged(); buildSaveLoadPanel(ctx, container, footer, prefs, onChanged, onClose) }
+            })
+            row.addView(Button(ctx).apply {
+                text = "LOAD"; textSize = 10f; setTextColor(COLOR_TEXT); setBackgroundResource(R.drawable.ats_btn_glass)
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 64), dp(ctx, 30))
+                setOnClickListener {
+                    if (prefs.loadSlot(slot)) {
+                        onChanged(); android.widget.Toast.makeText(ctx, "Loaded Slot $slot", android.widget.Toast.LENGTH_SHORT).show()
+                        buildSaveLoadPanel(ctx, container, footer, prefs, onChanged, onClose)
+                    }
+                }
+            })
+            container.addView(row)
+        }
+        setFooter(footer, makeActionBar(ctx, secondaryText = null, onSecondary = null, primaryText = "CLOSE", onPrimary = onClose))
+    }
+
+    fun buildProfilesPanel(ctx: Context, container: LinearLayout, footer: LinearLayout?, prefs: GamePrefs, onChanged: () -> Unit, onClose: () -> Unit) {
+        container.removeAllViews()
+        val input = android.widget.EditText(ctx).apply {
+            setText(prefs.profileName); setTextColor(COLOR_TEXT); textSize = 13f
+            setBackgroundResource(R.drawable.ats_row_bg); setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(ctx, 8) }
+        }
+        container.addView(TextView(ctx).apply { text = "ACTIVE DRIVER PROFILE"; setTextColor(COLOR_ACCENT); textSize = 11f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); setPadding(0, 0, 0, dp(ctx, 4)) })
+        container.addView(input)
+        container.addView(makeScsRow(ctx, "Home Garage", prefs.homeGarage.replace('_', ' ').uppercase(), "ACTIVE"))
+        container.addView(makeScsRow(ctx, "Deliveries / Miles", "${prefs.deliveriesCount} jobs completed", "${prefs.totalMiles} mi"))
+        setFooter(footer, makeActionBar(ctx, secondaryText = "CANCEL", onSecondary = onClose, primaryText = "SAVE PROFILE", onPrimary = {
+            prefs.profileName = input.text.toString().trim()
+            onChanged(); onClose()
         }))
     }
 }

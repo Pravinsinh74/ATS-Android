@@ -914,6 +914,36 @@ pub(crate) fn terrain_strip(a: &Node, b: &Node, length: f64, inner: f64, size: f
             batch.idx.extend(terrain::quad_indices(quad).map(|i| base + i));
         }
     }
+    // Seal any seam or recessed trench between road curbs/sidewalks and terrain strips by tucking
+    // a 0.75 m flush bridge strip horizontally inward under the road/sidewalk lip at h = 0.
+    if inner > 0.5 && !mats.is_empty() {
+        let tuck = inner.min(0.75);
+        let batch = out.batches.entry(mats[0].clone()).or_default();
+        batch.col.resize(batch.pos.len(), [128; 4]);
+        let base = batch.pos.len() as u32;
+        for r in 0..=along {
+            let t = r as f64 / along as f64;
+            let (p, right, up, _) = frame(a, b, t);
+            let w_in = p + right * (sign * (inner - tuck));
+            let w_out = p + right * (sign * inner);
+            for w in [w_in, w_out] {
+                batch.pos.push((w - out.anchor).as_vec3().to_array());
+                batch.nrm.push(up.as_vec3().to_array());
+                batch.uv.push(ground_uv(out.anchor, w));
+                batch.col.push(terrain::with_grey([128, 128, 128, 0], w.x, w.z));
+            }
+        }
+        for r in 0..along {
+            let v = base + (r as u32) * 2;
+            let quad = [
+                DVec3::from(Vec3::from(batch.pos[v as usize]).as_dvec3()),
+                DVec3::from(Vec3::from(batch.pos[(v + 1) as usize]).as_dvec3()),
+                DVec3::from(Vec3::from(batch.pos[(v + 2) as usize]).as_dvec3()),
+                DVec3::from(Vec3::from(batch.pos[(v + 3) as usize]).as_dvec3()),
+            ];
+            batch.idx.extend(terrain::quad_indices(quad).map(|i| v + i));
+        }
+    }
 }
 
 /// Writes each corner's vertex alpha from the quad word's flag bits (terrain-complete.md 6.3: 255 when the corner takes B,
@@ -948,7 +978,7 @@ pub(crate) fn grid_normals(pts: &[DVec3], origin: DVec3, start: [f32; 4], end: [
 /// was drawn between and leaves a hole (the largest in the city, about
 /// 80 m across); without it the patch meets its neighbors.
 fn patch(p: &wts_formats::map::items::BezierPatch, node: &Node, mats: &[String], out: &mut Built) {
-    if mats.is_empty() {
+    if mats.is_empty() || p.control_points.len() < 16 {
         return;
     }
     let origin = dpos(node);
@@ -1592,18 +1622,50 @@ pub(crate) fn gather(vfs: &Vfs, jobs: &Jobs, defs: &WorldDefs, ground: &crate::s
                 let edge_w = edge_tok.map(|t| edge_widths.get(&t.0).map_or(0.0, |w| w[usize::from(length >= 10.0)]));
                 for (side, rs, h, prof, coef) in [(Side::Right, &d.right, ruled.map_or((if solid[0] > 0.5 { solid[0] } else { half[0] }) + edge_w[0], |s| s[0]), r.right_profile, r.right_profile_coef), (Side::Left, &d.left, ruled.map_or((if solid[1] > 0.5 { solid[1] } else { half[1] }) + edge_w[1], |s| s[1]), r.left_profile, r.left_profile_coef)] {
                     let profile = terrain_profile(defs, &prof.to_string());
-                    // A profile token that does not resolve builds no ground on that side (the lookup-failure path is unread, A3-10).
-                    if profile.is_none() {
-                        continue;
-                    }
                     let before = road_ends.get(&a.uid).map(|e| e[usize::from(side == Side::Left)]).filter(|&(p, c)| p.0 != prof.0 || c != coef);
                     let before_profile = before.and_then(|(p, _)| terrain_profile(defs, &p.to_string()));
                     let from = before.map(|(_, c)| (before_profile.as_ref(), c));
-                    let mats: Vec<String> = terrain_mats(defs, &rs.terrain.materials);
-                    // Roads: per-corner quad mode is road_flags bit 17 (format-unknowns A.1); the noise levels stay on the item flags.
-                    let flags = item_flags.get(&(r.node0_uid, r.node1_uid)).copied().unwrap_or(0);
-                    let noise = terrain::SideNoise::road(flags, side == Side::Left);
-                    terrain_strip(a, b, length, f64::from(h), rs.terrain_size.to_f64(), side, Section { profile: profile.as_ref(), coef, from }, &rs.terrain, &mats, r.road_flags & terrain::ROAD_PER_CORNER_MODE != 0, noise, None, &mut side_terrain);
+                    let mut mats: Vec<String> = terrain_mats(defs, &rs.terrain.materials);
+                    if mats.is_empty() {
+                        mats.push(NOTFOUND.to_string());
+                    }
+                    let ts = rs.terrain_size.to_f64();
+                    if ts > 0.1 {
+                        // Roads: per-corner quad mode is road_flags bit 17 (format-unknowns A.1); the noise levels stay on the item flags.
+                        let flags = item_flags.get(&(r.node0_uid, r.node1_uid)).copied().unwrap_or(0);
+                        let noise = terrain::SideNoise::road(flags, side == Side::Left);
+                        terrain_strip(a, b, length, f64::from(h), ts, side, Section { profile: profile.as_ref(), coef, from }, &rs.terrain, &mats, r.road_flags & terrain::ROAD_PER_CORNER_MODE != 0, noise, None, &mut side_terrain);
+                    } else if h > 0.5 {
+                        // Seal curb-side gaps where a road edge/sidewalk has terrain_size = 0 (e.g. ATS 1.32 Nogales us_tmpl19).
+                        // Slightly recessed (-0.04 m) + MAT_TERRAIN push so it stays cleanly underneath any adjoining prefab yard.
+                        let sign = if side == Side::Right { 1.0 } else { -1.0 };
+                        let inner = (f64::from(h) - 0.75).max(0.0);
+                        let outer = f64::from(h) + 10.0;
+                        let rows = ((length / 5.0).ceil() as usize).clamp(1, 128);
+                        let batch = side_terrain.batches.entry(mats[0].clone()).or_default();
+                        batch.col.resize(batch.pos.len(), [128; 4]);
+                        let base = batch.pos.len() as u32;
+                        for r_i in 0..=rows {
+                            let (p, right_v, up_v, _) = frame(a, b, r_i as f64 / rows as f64);
+                            for x in [inner, outer] {
+                                let w = p + right_v * (sign * x) - up_v * 0.04;
+                                batch.pos.push((w - side_terrain.anchor).as_vec3().to_array());
+                                batch.nrm.push(up_v.as_vec3().to_array());
+                                batch.uv.push(ground_uv(side_terrain.anchor, w));
+                                batch.col.push(terrain::with_grey([128, 128, 128, 0], w.x, w.z));
+                            }
+                        }
+                        for r_i in 0..rows {
+                            let v = base + (r_i as u32) * 2;
+                            let quad = [
+                                DVec3::from(Vec3::from(batch.pos[v as usize]).as_dvec3()),
+                                DVec3::from(Vec3::from(batch.pos[(v + 1) as usize]).as_dvec3()),
+                                DVec3::from(Vec3::from(batch.pos[(v + 2) as usize]).as_dvec3()),
+                                DVec3::from(Vec3::from(batch.pos[(v + 3) as usize]).as_dvec3()),
+                            ];
+                            batch.idx.extend(terrain::quad_indices(quad).map(|i| v + i));
+                        }
+                    }
                 }
             }
             Some(((out, side_terrain, half), rails))
@@ -1657,7 +1719,10 @@ pub(crate) fn gather(vfs: &Vfs, jobs: &Jobs, defs: &WorldDefs, ground: &crate::s
             let length = f64::from(t.length).max(dpos(a).distance(dpos(b)));
             for (side, ts, q) in [(Side::Right, &t.right, &t.right_terrain), (Side::Left, &t.left, &t.left_terrain)] {
                 let profile = terrain_profile(defs, &ts.profile.to_string());
-                let mats: Vec<String> = terrain_mats(defs, &q.materials);
+                let mut mats: Vec<String> = terrain_mats(defs, &q.materials);
+                if mats.is_empty() && ts.terrain_size.to_f64() > 0.1 {
+                    mats.push(NOTFOUND.to_string());
+                }
                 let flags = item_flags.get(&(t.node0_uid, t.node1_uid)).copied().unwrap_or(0);
                 let per_corner = flags & terrain::PER_CORNER_MODE != 0;
                 let noise = terrain::SideNoise::terrain(flags, side == Side::Left);
@@ -1669,7 +1734,10 @@ pub(crate) fn gather(vfs: &Vfs, jobs: &Jobs, defs: &WorldDefs, ground: &crate::s
         });
         v.extend(jobs.map(&patches, 8, &|(p, n)| {
             let mut out = Built::new(MeshClass::Patch, dpos(n));
-            let mats: Vec<String> = terrain_mats(defs, &p.terrain.materials);
+            let mut mats: Vec<String> = terrain_mats(defs, &p.terrain.materials);
+            if mats.is_empty() {
+                mats.push(NOTFOUND.to_string());
+            }
             let mats = terrain::keyed(&mats, &p.terrain.colors);
             patch(p, n, &mats, &mut out);
             out

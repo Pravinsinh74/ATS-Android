@@ -17,11 +17,14 @@ void* ots_world_start(const char* game_dir, const char* cache_dir, void* window,
 void* ots_world_start_ex(const char* game_dir, const char* cache_dir, const char* truck_id, const char* start_city, void* window, unsigned int width, unsigned int height, unsigned int res_scale, unsigned int preset, unsigned int sector_limit, unsigned int ai_count, float fov_deg, float steer_sens, char* out_buf, size_t out_len);
 int ots_discover_trucks(const char* game_dir, char* out_buf, size_t out_len);
 int ots_extract_ui_assets(const char* game_dir, const char* out_dir, char* out_buf, size_t out_len);
+unsigned char* ots_load_menu_bg_rgba(const char* game_dir, unsigned int* out_w, unsigned int* out_h, size_t* out_len, char* out_path, size_t out_path_len);
+void ots_free_bytes(unsigned char* ptr, size_t len);
 int ots_export_ui_fixture(const char* game_dir, const char* fallback_dir, char* out_buf, size_t out_len);
 int ots_list_cities(const char* game_dir, char* out_buf, size_t out_len);
 int ots_list_jobs(const char* game_dir, char* out_buf, size_t out_len);
 int ots_world_step(void* handle, float fwd, float strafe, float lift, float dyaw, float dpitch, float dt, char* out_buf, size_t out_len);
 void ots_world_input(void* handle, float throttle, float brake, float steer, int cam_mode);
+void ots_world_set_gear(void* handle, int gear_sel, int park_brake);
 void ots_world_audio_state(void* handle, float* out_rpm, float* out_throttle);
 int ots_world_cycle_job(void* handle, char* out_buf, size_t out_len);
 int ots_world_set_job(void* handle, int job_idx, char* out_buf, size_t out_len);
@@ -32,6 +35,7 @@ void ots_world_apply_settings(void* handle, float fov_deg, float steer_sens, uns
 void ots_world_resize(void* handle, unsigned int width, unsigned int height);
 void ots_world_stop(void* handle);
 void* ots_menu_start(const char* game_dir, const char* cache_dir, const char* truck_id, void* window, unsigned int width, unsigned int height);
+void ots_menu_set_camera(void* handle, float yaw_deg, float pitch_deg, float dist);
 int ots_menu_step(void* handle, float dt);
 void ots_menu_stop(void* handle);
 }
@@ -144,6 +148,13 @@ Java_com_example_opentrucksim_OtsNativeBridge_nativeWorldInput(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_example_opentrucksim_OtsNativeBridge_nativeWorldSetGear(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jint gear_sel, jint park_brake) {
+    void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(handle));
+    ots_world_set_gear(ptr, gear_sel, park_brake);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_example_opentrucksim_OtsNativeBridge_nativeWorldAudioState(
     JNIEnv* env, jobject /*thiz*/, jlong handle, jfloatArray outState) {
     if (!outState || env->GetArrayLength(outState) < 2) return;
@@ -174,10 +185,10 @@ Java_com_example_opentrucksim_OtsNativeBridge_nativeWorldCycleCity(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_example_opentrucksim_OtsNativeBridge_nativeWorldMinimap(
     JNIEnv* env, jobject /*thiz*/, jlong handle) {
-    char buf[4096] = {0};
+    std::string buf(32768, '\0');
     void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(handle));
-    ots_world_minimap(ptr, buf, sizeof(buf));
-    return env->NewStringUTF(buf);
+    ots_world_minimap(ptr, buf.data(), buf.size());
+    return env->NewStringUTF(buf.c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -209,6 +220,13 @@ Java_com_example_opentrucksim_OtsNativeBridge_nativeMenuStart(
     if (c) env->ReleaseStringUTFChars(jcache, c);
     if (t) env->ReleaseStringUTFChars(jtruck, t);
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(handle));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_opentrucksim_OtsNativeBridge_nativeMenuSetCamera(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jfloat yawDeg, jfloat pitchDeg, jfloat dist) {
+    void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(handle));
+    ots_menu_set_camera(ptr, yawDeg, pitchDeg, dist);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -273,6 +291,38 @@ Java_com_example_opentrucksim_OtsNativeBridge_nativeExtractUiAssets(
     if (game) env->ReleaseStringUTFChars(jgame, game);
     if (out) env->ReleaseStringUTFChars(jout, out);
     return env->NewStringUTF(buf);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_example_opentrucksim_OtsNativeBridge_nativeLoadMenuBgRgba(
+    JNIEnv* env, jobject /*thiz*/, jstring jgame) {
+    const char* game = jgame ? env->GetStringUTFChars(jgame, nullptr) : nullptr;
+    unsigned int w = 0, h = 0;
+    size_t len = 0;
+    char path_buf[512] = {0};
+    unsigned char* rgba = ots_load_menu_bg_rgba(game, &w, &h, &len, path_buf, sizeof(path_buf));
+    if (game) env->ReleaseStringUTFChars(jgame, game);
+    if (!rgba || w == 0 || h == 0 || len == 0 || len != static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+        if (rgba) ots_free_bytes(rgba, len);
+        return nullptr;
+    }
+    const jsize total = static_cast<jsize>(8 + len);
+    jbyteArray arr = env->NewByteArray(total);
+    if (arr) {
+        jbyte hdr[8];
+        hdr[0] = static_cast<jbyte>(w & 0xFFu);
+        hdr[1] = static_cast<jbyte>((w >> 8) & 0xFFu);
+        hdr[2] = static_cast<jbyte>((w >> 16) & 0xFFu);
+        hdr[3] = static_cast<jbyte>((w >> 24) & 0xFFu);
+        hdr[4] = static_cast<jbyte>(h & 0xFFu);
+        hdr[5] = static_cast<jbyte>((h >> 8) & 0xFFu);
+        hdr[6] = static_cast<jbyte>((h >> 16) & 0xFFu);
+        hdr[7] = static_cast<jbyte>((h >> 24) & 0xFFu);
+        env->SetByteArrayRegion(arr, 0, 8, hdr);
+        env->SetByteArrayRegion(arr, 8, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(rgba));
+    }
+    ots_free_bytes(rgba, len);
+    return arr;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

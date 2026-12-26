@@ -36,6 +36,12 @@
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:theme="@style/Theme.OtsAndroid" />
+        <activity
+            android:name=".VehicleBrowserActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.OtsAndroid" />
     </application>
 
 </manifest>
