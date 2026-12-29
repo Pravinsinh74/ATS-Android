@@ -25,7 +25,7 @@ class GamePrefs(context: Context) {
         set(v) = prefs.edit().putString("selected_city", v).apply()
 
     var preset: Int // 0=Low, 1=Medium, 2=High, 3=Ultra
-        get() = prefs.getInt("gfx_preset", 2).coerceIn(0, 3)
+        get() = prefs.getInt("gfx_preset", 1).coerceIn(0, 3)
         set(v) = prefs.edit().putInt("gfx_preset", v.coerceIn(0, 3)).apply()
 
     var resScale: Int // 75, 85, 100

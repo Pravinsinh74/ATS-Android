@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.opentrucksim"
         minSdk = 24
         targetSdk = 35
-        versionCode = 50
-        versionName = "0.23.0-android-port"
+        versionCode = 55
+        versionName = "0.28.0-android-port"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

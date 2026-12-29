@@ -97,11 +97,20 @@ impl Sector {
                         ),
                         _ => String::new(),
                     };
+                    let hex_slice = |off: usize, len: usize| -> String {
+                        let end = off.saturating_add(len).min(data.len());
+                        data.get(off..end)
+                            .map(|s| s.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""))
+                            .unwrap_or_default()
+                    };
+                    let err_off = error.offset;
                     return Err(ParseError {
                         error,
                         item_type: name.to_string(),
                         context: format!(
-                            "{name} item {index} of {count} starting at offset {start}{previous}"
+                            "{name} item {index} of {count} starting at offset {start}{previous} | start_hex={} | err_hex={}",
+                            hex_slice(start, 48),
+                            hex_slice(err_off.saturating_sub(8), 24),
                         ),
                     });
                 }

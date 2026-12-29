@@ -411,6 +411,24 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
             pauseFooter.visibility = View.GONE
             pauseOverlay.visibility = View.GONE
         }
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (pauseOverlay.visibility == View.VISIBLE) {
+                    val t = pauseTitle.text.toString()
+                    when {
+                        t.startsWith("OPTIONS  •") -> openOptionsOverlay()
+                        t.startsWith("PAUSED") -> {
+                            pauseFooter.removeAllViews()
+                            pauseFooter.visibility = View.GONE
+                            pauseOverlay.visibility = View.GONE
+                        }
+                        else -> openPauseOverlay()
+                    }
+                } else {
+                    openPauseOverlay()
+                }
+            }
+        })
     }
 
     private fun showPausePanel(title: String) {
@@ -453,7 +471,7 @@ class WorldActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val raw = bridge.nativeListCities(dir)
             val points = AtsUiKit.parseCityPoints(raw)
             val names = points.map { it.name }
-            val mapBackground = decodeWorldMapBackground(bridge.nativeLoadWorldMapRgba(dir))
+            val mapBackground = AtsUiKit.loadCachedWorldMapBackground(dir) { bridge.nativeLoadWorldMapRgba(it) }
             runOnUiThread {
                 pauseTitle.text = "WORLD MAP  (${names.size} CITIES)"
                 AtsUiKit.buildWorldMapPanel(

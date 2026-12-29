@@ -915,9 +915,9 @@ pub(crate) fn terrain_strip(a: &Node, b: &Node, length: f64, inner: f64, size: f
         }
     }
     // Seal any seam or recessed trench between road curbs/sidewalks and terrain strips by tucking
-    // a 0.75 m flush bridge strip horizontally inward under the road/sidewalk lip at h = 0.
+    // a 1.5 m flush bridge strip horizontally inward under the road/sidewalk lip at h = 0.
     if inner > 0.5 && !mats.is_empty() {
-        let tuck = inner.min(0.75);
+        let tuck = inner.min(1.5);
         let batch = out.batches.entry(mats[0].clone()).or_default();
         batch.col.resize(batch.pos.len(), [128; 4]);
         let base = batch.pos.len() as u32;
@@ -942,6 +942,26 @@ pub(crate) fn terrain_strip(a: &Node, b: &Node, length: f64, inner: f64, size: f
                 DVec3::from(Vec3::from(batch.pos[(v + 3) as usize]).as_dvec3()),
             ];
             batch.idx.extend(terrain::quad_indices(quad).map(|i| v + i));
+        }
+    }
+    // Add a subtle -2.5 m downward earth skirt along the outer strip edge to close slope/sector seams.
+    if !mats.is_empty() && across >= 1 {
+        let batch = out.batches.entry(mats[0].clone()).or_default();
+        batch.col.resize(batch.pos.len(), [128; 4]);
+        let base = batch.pos.len() as u32;
+        for r in 0..=along {
+            let w_top = pts[r * w1 + across];
+            let w_bot = w_top - DVec3::Y * 2.5;
+            for w in [w_top, w_bot] {
+                batch.pos.push((w - out.anchor).as_vec3().to_array());
+                batch.nrm.push(DVec3::Y.as_vec3().to_array());
+                batch.uv.push(ground_uv(out.anchor, w));
+                batch.col.push(terrain::with_grey([118, 118, 118, 0], w.x, w.z));
+            }
+        }
+        for r in 0..along {
+            let v = base + (r as u32) * 2;
+            batch.idx.extend([v, v + 1, v + 2, v + 2, v + 1, v + 3]);
         }
     }
 }
@@ -1639,8 +1659,8 @@ pub(crate) fn gather(vfs: &Vfs, jobs: &Jobs, defs: &WorldDefs, ground: &crate::s
                         // Seal curb-side gaps where a road edge/sidewalk has terrain_size = 0 (e.g. ATS 1.32 Nogales us_tmpl19).
                         // Slightly recessed (-0.04 m) + MAT_TERRAIN push so it stays cleanly underneath any adjoining prefab yard.
                         let sign = if side == Side::Right { 1.0 } else { -1.0 };
-                        let inner = (f64::from(h) - 0.75).max(0.0);
-                        let outer = f64::from(h) + 10.0;
+                        let inner = (f64::from(h) - 1.2).max(0.0);
+                        let outer = f64::from(h) + 18.0;
                         let rows = ((length / 5.0).ceil() as usize).clamp(1, 128);
                         let batch = side_terrain.batches.entry(mats[0].clone()).or_default();
                         batch.col.resize(batch.pos.len(), [128; 4]);

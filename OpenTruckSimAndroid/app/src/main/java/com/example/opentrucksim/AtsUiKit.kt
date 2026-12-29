@@ -577,7 +577,6 @@ object AtsUiKit {
                     addSegmentedRow(container, "Resolution Scale", resOpts.map { "$it%" }, resOpts.indexOfFirst { it >= prefs.resScale }.coerceAtLeast(0)) { prefs.resScale = resOpts[it] }
                     addSegmentedRow(container, "Draw Distance", secOpts.map { "$it sec" }, secOpts.indexOfFirst { it >= prefs.sectorLimit }.coerceAtLeast(0)) { prefs.sectorLimit = secOpts[it] }
                     addSegmentedRow(container, "FPS Target", fpsOpts.map { "$it" }, fpsOpts.indexOfFirst { it >= prefs.fpsTarget }.coerceAtLeast(0)) { prefs.fpsTarget = fpsOpts[it] }
-                    addToggleRow(container, "Show Debug Telemetry HUD", "Show FPS, draw count, tris, and missing textures beside Route Advisor", prefs.debugHud) { prefs.debugHud = it }
                 }
                 1 -> { // Audio
                     addToggleRow(container, "Mute Master Audio", "Disable menu music and gapless engine loop", prefs.audioMuted) {
@@ -614,6 +613,7 @@ object AtsUiKit {
                     container.addView(makeScsRow(ctx, "Route Advisor Toggle", "Top-right ◎ button cycles Full / Compact / Hidden", "ACTIVE"))
                 }
                 5 -> { // Diagnostics
+                    addToggleRow(container, "Show Debug Telemetry HUD", "Show FPS, draw count, tris, and missing textures beside Route Advisor", prefs.debugHud) { prefs.debugHud = it }
                     container.addView(makeScsRow(ctx, "Game Archive Directory", prefs.gameDir.ifBlank { "Not configured — tap to AUTO-FIND or SET PATH" }, "CHANGE") {
                         showGameDirModal(ctx, prefs) { newPath ->
                             onGameDirChanged?.invoke(newPath)
@@ -929,7 +929,42 @@ object AtsUiKit {
         if (first != null) renderDetail(first.first, first.second)
     }
 
-    // --- Real-Coordinate ATS 1.32 World Map (West-East / North-South X,Z + MST highway graph) ---
+    @Volatile private var cachedMapDir: String? = null
+    @Volatile private var cachedMapBg: WorldMapBackground? = null
+
+    fun loadCachedWorldMapBackground(dir: String, rawLoader: (String) -> ByteArray?): WorldMapBackground? {
+        if (cachedMapDir == dir && cachedMapBg != null) return cachedMapBg
+        val raw = rawLoader(dir) ?: return null
+        if (raw.size < 20) return null
+        val header = java.nio.ByteBuffer.wrap(raw, 0, 20).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val width = header.int
+        val height = header.int
+        val centerX = header.float
+        val centerZ = header.float
+        val halfSize = header.float
+        val pixels = width.toLong() * height.toLong()
+        if (width <= 0 || height <= 0 || pixels > 4_000_000L || raw.size.toLong() != 20L + pixels * 4L || halfSize <= 0f) {
+            return null
+        }
+        val colors = IntArray(pixels.toInt())
+        var offset = 20
+        for (i in colors.indices) {
+            colors[i] = Color.argb(
+                raw[offset + 3].toInt() and 0xff,
+                raw[offset].toInt() and 0xff,
+                raw[offset + 1].toInt() and 0xff,
+                raw[offset + 2].toInt() and 0xff,
+            )
+            offset += 4
+        }
+        val bitmap = Bitmap.createBitmap(colors, width, height, Bitmap.Config.ARGB_8888)
+        val bg = WorldMapBackground(bitmap, centerX, centerZ, halfSize)
+        cachedMapDir = dir
+        cachedMapBg = bg
+        return bg
+    }
+
+    // --- Real-Coordinate ATS 1.32 World Map (West-East / North-South X,Z + smooth highway curves) ---
     fun buildWorldMapPanel(
         ctx: Context,
         container: LinearLayout,
@@ -953,12 +988,13 @@ object AtsUiKit {
         val maxZ = ptsInput.maxOfOrNull { it.z } ?: 1f
         val spanX = (maxX - minX).coerceAtLeast(1f)
         val spanZ = (maxZ - minZ).coerceAtLeast(1f)
-        val activeCity = ptsInput.firstOrNull { it.name.equals(selectedCity, ignoreCase = true) }
-        var zoom = if (activeCity?.hasCoords == true && mapBackground != null) 1.8f else 1.0f
+        val fitSpanX = (spanX * 1.12f).coerceAtLeast(1f)
+        val fitSpanZ = (spanZ * 1.12f).coerceAtLeast(1f)
+        var zoom = 1.0f
         val fallbackCenterX = (minX + maxX) * 0.5f
         val fallbackCenterZ = (minZ + maxZ) * 0.5f
-        var focusX = activeCity?.x ?: mapBackground?.centerX ?: fallbackCenterX
-        var focusZ = activeCity?.z ?: mapBackground?.centerZ ?: fallbackCenterZ
+        var focusX = fallbackCenterX
+        var focusZ = fallbackCenterZ
         var lastTouchX = 0f
         var lastTouchY = 0f
 
@@ -981,27 +1017,26 @@ object AtsUiKit {
         val mapCanvas = object : View(ctx) {
             private val bg = Paint().apply { color = Color.parseColor("#464438") }
             private val grid = Paint().apply { color = Color.parseColor("#2A6E6B58"); strokeWidth = 1.2f }
-            private val hwyBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22211C"); strokeWidth = 7f; strokeCap = Paint.Cap.ROUND }
-            private val hwy = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EEB834"); strokeWidth = 3.8f; strokeCap = Paint.Cap.ROUND }
+            private val hwyBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.parseColor("#22211C"); strokeWidth = 6.5f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+            private val hwy = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.parseColor("#EEB834"); strokeWidth = 3.2f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
             private val routeLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT; textSize = 11f; isFakeBoldText = true; setShadowLayer(2f, 0f, 1f, Color.BLACK) }
-            private val route = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E42A22"); strokeWidth = 4.2f; strokeCap = Paint.Cap.ROUND }
+            private val route = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.parseColor("#E42A22"); strokeWidth = 4.2f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
             private val pin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5") }
             private val pinCur = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#5BC0EB") }
             private val pinSel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT }
-            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5"); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); setShadowLayer(2f, 0f, 1f, Color.BLACK) }
-            private val txtSel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT; textSize = 16f; isFakeBoldText = true; setShadowLayer(2f, 0f, 1f, Color.BLACK) }
+            private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F0F2F5"); textSize = 12.5f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); setShadowLayer(2f, 0f, 1f, Color.BLACK) }
+            private val txtSel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_ACCENT; textSize = 15f; isFakeBoldText = true; setShadowLayer(2f, 0f, 1f, Color.BLACK) }
             private val compassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#B0FFFFFF"); textSize = 13f; isFakeBoldText = true }
 
             override fun onDraw(c: Canvas) {
                 val w = width.toFloat()
                 val h = height.toFloat()
                 c.drawRect(0f, 0f, w, h, bg)
-                val padX = 52f
-                val padY = 26f
+                val padX = 28f
+                val padY = 18f
                 val availW = (w - padX * 2f).coerceAtLeast(10f)
                 val availH = (h - padY * 2f).coerceAtLeast(10f)
-                val mapHalf = mapBackground?.halfSize ?: maxOf(spanX, spanZ) * 0.5f
-                val baseScale = minOf(availW / (mapHalf * 2f), availH / (mapHalf * 2f)) * zoom
+                val baseScale = minOf(availW / fitSpanX, availH / fitSpanZ) * zoom
                 val cx = w * 0.5f
                 val cy = h * 0.5f
                 fun screenX(x: Float) = cx + (x - focusX) * baseScale
@@ -1030,17 +1065,29 @@ object AtsUiKit {
                     Triple(cp.name, px, py)
                 }
 
+                // Draw smooth quadratic-curved highway corridors (keep subtle when real ATS map bitmap is loaded).
+                hwyBorder.alpha = if (mapBackground != null) 115 else 255
+                hwy.alpha = if (mapBackground != null) 155 else 255
                 for ((name, citiesOnRoute) in corridors) {
                     val path = Path()
-                    citiesOnRoute.forEachIndexed { index, city ->
-                        val px = screenX(city.x)
-                        val py = screenY(city.z)
-                        if (index == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    val pts = citiesOnRoute.map { screenX(it.x) to screenY(it.z) }
+                    path.moveTo(pts[0].first, pts[0].second)
+                    if (pts.size == 2) {
+                        path.lineTo(pts[1].first, pts[1].second)
+                    } else {
+                        for (i in 1 until pts.size - 1) {
+                            val mx = (pts[i].first + pts[i + 1].first) * 0.5f
+                            val my = (pts[i].second + pts[i + 1].second) * 0.5f
+                            path.quadTo(pts[i].first, pts[i].second, mx, my)
+                        }
+                        path.lineTo(pts.last().first, pts.last().second)
                     }
                     c.drawPath(path, hwyBorder)
                     c.drawPath(path, hwy)
-                    val middle = citiesOnRoute[citiesOnRoute.size / 2]
-                    c.drawText(name, screenX(middle.x) + 4f, screenY(middle.z) - 4f, routeLabel)
+                    if (zoom >= 1.15f) {
+                        val middle = citiesOnRoute[citiesOnRoute.size / 2]
+                        c.drawText(name, screenX(middle.x) + 4f, screenY(middle.z) - 4f, routeLabel)
+                    }
                 }
 
                 val curPt = screenPts.firstOrNull { it.first == selectedCity }
@@ -1049,21 +1096,31 @@ object AtsUiKit {
                     c.drawLine(curPt.second, curPt.third, destPt.second, destPt.third, route)
                 }
 
-                // Draw city pins and non-overlapping labels (prioritize selected & current)
+                // Draw city pins and zoom-aware non-overlapping labels (prioritize selected & current)
                 val drawnLabels = mutableListOf<android.graphics.RectF>()
+                val majorHubs = setOf("portland", "sacramento", "san_francisc", "los_angeles", "las_vegas", "phoenix", "tucson", "nogales", "albuquerque", "reno", "flagstaff", "medford", "elko")
+                val minGapX = if (zoom < 1.35f) 18f else if (zoom < 2.0f) 10f else 4f
+                val minGapY = if (zoom < 1.35f) 6f else 3f
                 val order = screenPts.indices.sortedByDescending {
                     val n = screenPts[it].first
-                    if (n == pickedCity) 2 else if (n == selectedCity) 1 else 0
+                    when {
+                        n == pickedCity -> 3
+                        n == selectedCity -> 2
+                        cityKey(n) in majorHubs -> 1
+                        else -> 0
+                    }
                 }
                 for (idx in order) {
                     val (name, px, py) = screenPts[idx]
                     val isSel = name == pickedCity
                     val isCur = name == selectedCity
-                    c.drawCircle(px, py, if (isSel) 7f else if (isCur) 5.5f else 4f, if (isSel) pinSel else if (isCur) pinCur else pin)
+                    val isHub = cityKey(name) in majorHubs
+                    c.drawCircle(px, py, if (isSel) 7f else if (isCur) 5.5f else if (isHub) 4.2f else 3.2f, if (isSel) pinSel else if (isCur) pinCur else pin)
+                    if (!isSel && !isCur && !isHub && zoom < 1.25f) continue
                     val nice = name.replace('_', ' ').split(' ').joinToString(" ") { w2 -> w2.replaceFirstChar { it.uppercase() } }
                     val pObj = if (isSel) txtSel else txt
                     val tw = pObj.measureText(nice)
-                    val box = android.graphics.RectF(px + 6f, py - 12f, px + 8f + tw, py + 5f)
+                    val box = android.graphics.RectF(px + 5f - minGapX * 0.5f, py - 12f - minGapY, px + 8f + tw + minGapX * 0.5f, py + 5f + minGapY)
                     val overlaps = !isSel && !isCur && drawnLabels.any { android.graphics.RectF.intersects(it, box) }
                     if (!overlaps) {
                         c.drawText(nice, px + 7f, py + 4f, pObj)
@@ -1081,12 +1138,11 @@ object AtsUiKit {
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        val padX = 52f
-                        val padY = 26f
-                        val mapHalf = mapBackground?.halfSize ?: maxOf(spanX, spanZ) * 0.5f
+                        val padX = 28f
+                        val padY = 18f
                         val scale = minOf(
-                            (width - padX * 2f).coerceAtLeast(10f) / (mapHalf * 2f),
-                            (height - padY * 2f).coerceAtLeast(10f) / (mapHalf * 2f),
+                            (width - padX * 2f).coerceAtLeast(10f) / fitSpanX,
+                            (height - padY * 2f).coerceAtLeast(10f) / fitSpanZ,
                         ) * zoom
                         if (scale > 0f) {
                             focusX -= (event.x - lastTouchX) / scale
@@ -1117,7 +1173,7 @@ object AtsUiKit {
                     setPadding(0, 0, 0, 0)
                     setBackgroundResource(R.drawable.ats_btn_glass)
                     layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 30)).apply { bottomMargin = dp(ctx, 4) }
-                    setOnClickListener { zoom = (zoom * 1.25f).coerceAtMost(3.2f); mapCanvas.invalidate() }
+                    setOnClickListener { zoom = (zoom * 1.25f).coerceAtMost(4.5f); mapCanvas.invalidate() }
                 })
                 addView(Button(ctx).apply {
                     text = "−"
@@ -1125,7 +1181,7 @@ object AtsUiKit {
                     setPadding(0, 0, 0, 0)
                     setBackgroundResource(R.drawable.ats_btn_glass)
                     layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 30)).apply { bottomMargin = dp(ctx, 4) }
-                    setOnClickListener { zoom = (zoom / 1.25f).coerceAtLeast(0.7f); mapCanvas.invalidate() }
+                    setOnClickListener { zoom = (zoom / 1.25f).coerceAtLeast(0.75f); mapCanvas.invalidate() }
                 })
                 addView(Button(ctx).apply {
                     text = "FIT"
@@ -1136,8 +1192,8 @@ object AtsUiKit {
                     layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 28))
                     setOnClickListener {
                         zoom = 1.0f
-                        focusX = mapBackground?.centerX ?: fallbackCenterX
-                        focusZ = mapBackground?.centerZ ?: fallbackCenterZ
+                        focusX = fallbackCenterX
+                        focusZ = fallbackCenterZ
                         mapCanvas.invalidate()
                     }
                 })

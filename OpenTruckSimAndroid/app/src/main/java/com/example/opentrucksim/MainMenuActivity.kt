@@ -83,6 +83,22 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             drawerFooter.visibility = View.GONE
             drawerOverlay.visibility = View.GONE
         }
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (splashOverlay.visibility == View.VISIBLE) {
+                    dismissSplash()
+                } else if (drawerOverlay.visibility == View.VISIBLE) {
+                    if (drawerTitle.text.toString().startsWith("OPTIONS  •")) {
+                        openOptionsDrawer()
+                    } else {
+                        closeDrawer()
+                    }
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
         splashOverlay.setOnClickListener { dismissSplash() }
 
         desktopUiRoot.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
@@ -799,6 +815,7 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val raw = bridge.nativeListCities(dir)
             val points = AtsUiKit.parseCityPoints(raw)
             val names = points.map { it.name }
+            val mapBackground = AtsUiKit.loadCachedWorldMapBackground(dir) { bridge.nativeLoadWorldMapRgba(it) }
             runOnUiThread {
                 drawerTitle.text = "WORLD MAP  (${names.size} CITIES)"
                 AtsUiKit.buildWorldMapPanel(
@@ -815,6 +832,7 @@ class MainMenuActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     onBack = { closeDrawer() },
                     footer = drawerFooter,
                     cityPoints = points,
+                    mapBackground = mapBackground,
                 )
             }
         }

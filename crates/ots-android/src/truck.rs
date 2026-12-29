@@ -827,9 +827,9 @@ impl TruckState {
         let diff = steer_target - self.steer_rad;
         self.steer_rad += diff * (1.0 - (-steer_rate * dt).exp());
 
-        // Real D / N / R / P longitudinal dynamics (BRAKE NEVER reverses).
+        // Strict P / D / N / R longitudinal dynamics (BRAKE NEVER auto-reverses in D).
         if self.park_brake {
-            let stop_f = 22.0 * dt;
+            let stop_f = 24.0 * dt;
             if self.speed.abs() <= stop_f {
                 self.speed = 0.0;
             } else {
@@ -847,8 +847,8 @@ impl TruckState {
                 // Neutral (N): engine revs in place (no wheel thrust).
             }
             if brake > 0.01 {
-                // BRAKE only decelerates toward 0 MPH — never shifts into reverse.
-                let decel = 15.5 * brake * dt;
+                // BRAKE always decelerates toward 0 MPH and holds stationary.
+                let decel = 16.5 * brake * dt;
                 if self.speed.abs() <= decel {
                     self.speed = 0.0;
                 } else {
@@ -864,7 +864,7 @@ impl TruckState {
                 }
             }
         }
-        // Prevent unintended direction creep opposite the selected gear at low speed.
+        // Strictly clamp direction to the selected gear (no reverse in D, no forward in R).
         if self.gear_sel > 0 && self.speed < 0.0 {
             self.speed = 0.0;
         } else if self.gear_sel < 0 && self.speed > 0.0 {

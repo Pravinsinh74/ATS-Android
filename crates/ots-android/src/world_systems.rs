@@ -377,11 +377,12 @@ impl TrailerState {
         }
         let diff_rad = ((truck_yaw_deg - self.yaw_deg + 540.0).rem_euclid(360.0) - 180.0)
             .to_radians();
-        let yaw_rate = (truck_speed / self.trailer_len) * diff_rad.sin();
+        let eff_speed = if truck_speed < 0.0 { truck_speed * 0.65 } else { truck_speed };
+        let yaw_rate = (eff_speed / self.trailer_len) * diff_rad.sin();
         self.yaw_deg = (self.yaw_deg + yaw_rate.to_degrees() * dt).rem_euclid(360.0);
-        // Clamp jackknife angle to +/- 65 deg.
+        // Clamp jackknife angle to +/- 55 deg.
         let clamped_diff = ((truck_yaw_deg - self.yaw_deg + 540.0).rem_euclid(360.0) - 180.0)
-            .clamp(-65.0, 65.0);
+            .clamp(-55.0, 55.0);
         self.yaw_deg = (truck_yaw_deg - clamped_diff).rem_euclid(360.0);
 
         let rel_yaw = (self.yaw_deg - truck_yaw_deg).to_radians() as f32;

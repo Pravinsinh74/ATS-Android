@@ -91,6 +91,52 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
+
+    pub(crate) fn set_pos(&mut self, pos: usize) {
+        self.pos = pos.min(self.data.len());
+    }
+
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// True if `at` looks like the start of a valid map `Item` (`type_id` + `uid` + 10 finite ordered `kdop` floats).
+    pub(crate) fn looks_like_item_at(&self, at: usize) -> bool {
+        if at + 57 > self.data.len() {
+            return false;
+        }
+        let b = &self.data[at..at + 57];
+        let type_id = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        if crate::items::type_name(type_id).is_none() {
+            return false;
+        }
+        let uid = u64::from_le_bytes(b[4..12].try_into().unwrap());
+        if uid == 0 {
+            return false;
+        }
+        for k in 0..5 {
+            let mn = f32::from_le_bytes(b[12 + k * 4..16 + k * 4].try_into().unwrap());
+            let mx = f32::from_le_bytes(b[32 + k * 4..36 + k * 4].try_into().unwrap());
+            if !mn.is_finite() || !mx.is_finite() || mn.abs() > 1.0e7 || mx.abs() > 1.0e7 || mn > mx + 0.05 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True if `at` looks like the start of the sector node list (last item ended cleanly).
+    pub(crate) fn looks_like_nodes_at(&self, at: usize) -> bool {
+        if at + 4 > self.data.len() {
+            return false;
+        }
+        let n = u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap()) as usize;
+        // Each Node is 56 bytes in v855..907 (8 uid + 12 pos + 16 rot + 8 bwd + 8 fwd + 4 flags).
+        n > 0 && at + 4 + n.saturating_mul(56) == self.data.len()
+    }
+
+    pub(crate) fn looks_like_boundary_at(&self, at: usize) -> bool {
+        self.looks_like_item_at(at) || self.looks_like_nodes_at(at)
+    }
 }
 
 pub struct Writer {

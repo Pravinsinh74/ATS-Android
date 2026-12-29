@@ -500,12 +500,12 @@ pub(crate) fn outline_ground(outline: &[(DVec3, DVec3)], size: f64, sec: Section
     // One value per vertex on painted grids, one per cell otherwise.
     paint_cells(&pts, &nrm, along, across, quads, stored, mats, first, out);
     // Seal any seam or trench between prefab sidewalks/curbs and node terrain by tucking
-    // a 0.75 m flush bridge strip inward under the prefab outline at height 0.
+    // a 1.5 m flush bridge strip inward under the prefab outline at height 0.
     let batch = out.batches.entry(first.to_string()).or_default();
     batch.col.resize(batch.pos.len(), [128; 4]);
     let base = batch.pos.len() as u32;
     for (p, n) in outline {
-        let w_in = *p - *n * 0.75;
+        let w_in = *p - *n * 1.5;
         let w_out = *p;
         for w in [w_in, w_out] {
             batch.pos.push((w - out.anchor).as_vec3().to_array());

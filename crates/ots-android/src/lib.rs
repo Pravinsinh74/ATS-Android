@@ -1834,7 +1834,7 @@ pub fn safe_desert_skirt_y(
 ) -> f64 {
     let node_min = lowest_world_y(loaded, fallback_y);
     let mesh_min = lowest_scene_y(scene).unwrap_or(node_min);
-    node_min.min(mesh_min) - 2.0
+    node_min.min(mesh_min) - 8.0
 }
 
 /// Probes mounted `.scs` archives for a real ATS 1.32 desert/sand terrain material.
@@ -1874,7 +1874,7 @@ pub fn add_textured_desert_ground_skirt(
     skirt_y: f64,
 ) {
     const HALF: f32 = 12000.0;
-    const UV_TILE: f32 = 600.0; // 40 m per tile across 24 km
+    const UV_TILE: f32 = 120.0; // 200 m per tile across 24 km (softens harsh repeating grid)
     let positions = [
         [-HALF, 0.0, -HALF],
         [HALF, 0.0, -HALF],
@@ -1969,6 +1969,10 @@ struct MaliSafeMode {
     texture_max: u32,
     plant_cap: usize,
     radius: f64,
+    object_m: f32,
+    vegetation_m: f32,
+    min_pixels: f32,
+    veg_lod_scale: f32,
     ssao: bool,
     shadows: bool,
     shadow_res: u32,
@@ -1984,14 +1988,18 @@ const MALI_SAFE_MODE: MaliSafeMode = MaliSafeMode {
     max_short: 480,
     texture_max: 512,
     plant_cap: 0,
-    radius: 750.0,
+    radius: 320.0,
+    object_m: 280.0,
+    vegetation_m: 90.0,
+    min_pixels: 4.5,
+    veg_lod_scale: 6.0,
     ssao: false,
     shadows: false,
     shadow_res: 0,
     shadow_mode: wts_render::ShadowMode::Stock,
     supersample: 1,
-    fog_start: 420.0,
-    view: wts_render::ViewDistance::Low,
+    fog_start: 210.0,
+    view: wts_render::ViewDistance::Potato,
 };
 
 fn preset_for(preset: u32) -> MaliSafeMode {
@@ -2002,45 +2010,57 @@ fn preset_for(preset: u32) -> MaliSafeMode {
             max_long: 960,
             max_short: 540,
             texture_max: 512,
-            plant_cap: 1200,
-            radius: 1000.0,
+            plant_cap: 150,
+            radius: 420.0,
+            object_m: 380.0,
+            vegetation_m: 130.0,
+            min_pixels: 3.5,
+            veg_lod_scale: 5.0,
             ssao: false,
             shadows: false,
             shadow_res: 0,
             shadow_mode: wts_render::ShadowMode::Stock,
             supersample: 1,
-            fog_start: 650.0,
-            view: wts_render::ViewDistance::Medium,
+            fog_start: 280.0,
+            view: wts_render::ViewDistance::Potato,
         },
         2 => MaliSafeMode {
             name: "High",
+            max_long: 1120,
+            max_short: 630,
+            texture_max: 768,
+            plant_cap: 400,
+            radius: 450.0,
+            object_m: 420.0,
+            vegetation_m: 170.0,
+            min_pixels: 2.8,
+            veg_lod_scale: 4.0,
+            ssao: false,
+            shadows: false,
+            shadow_res: 0,
+            shadow_mode: wts_render::ShadowMode::Stock,
+            supersample: 1,
+            fog_start: 330.0,
+            view: wts_render::ViewDistance::Potato,
+        },
+        _ => MaliSafeMode {
+            name: "Ultra",
             max_long: 1280,
             max_short: 720,
             texture_max: 1024,
-            plant_cap: 4500,
-            radius: 1450.0,
-            ssao: true,
+            plant_cap: 1000,
+            radius: 650.0,
+            object_m: 620.0,
+            vegetation_m: 260.0,
+            min_pixels: 1.8,
+            veg_lod_scale: 3.0,
+            ssao: false,
             shadows: true,
             shadow_res: 1024,
             shadow_mode: wts_render::ShadowMode::Stable,
             supersample: 1,
-            fog_start: 950.0,
-            view: wts_render::ViewDistance::High,
-        },
-        _ => MaliSafeMode {
-            name: "Ultra",
-            max_long: 1600,
-            max_short: 900,
-            texture_max: 1024,
-            plant_cap: 12000,
-            radius: 1900.0,
-            ssao: true,
-            shadows: true,
-            shadow_res: 2048,
-            shadow_mode: wts_render::ShadowMode::Soft,
-            supersample: 2,
-            fog_start: 1300.0,
-            view: wts_render::ViewDistance::Ultra,
+            fog_start: 460.0,
+            view: wts_render::ViewDistance::Low,
         },
     }
 }
@@ -2332,6 +2352,20 @@ fn start_world_inner(
         }
     };
 
+    // Enforce Mali-friendly object/vegetation draw distance and screen-size culling (cuts 4.7k draws / 1.5M tris).
+    renderer.set_view_params(wts_render::ViewParams {
+        object_m: active_gfx.object_m,
+        min_pixels: active_gfx.min_pixels,
+        cascades: if active_gfx.shadows { 2 } else { 0 },
+        far_shadow: false,
+        vegetation_m: active_gfx.vegetation_m,
+        tree_shadow_m: if active_gfx.shadows { 60.0 } else { 0.0 },
+        plant_shadow_m: 0.0,
+        plant_radius_m: 2.5,
+        veg_lod_scale: active_gfx.veg_lod_scale,
+        veg_soft_shadow_m: 0.0,
+    });
+
     // Set sunlit Southwest midday lighting & sky dome — without set_daylight(), wts-render renders pitch-black unlit_day()!
     let sun_az = 215.0f32;
     let sun_el = 44.0f32;
@@ -2353,8 +2387,8 @@ fn start_world_inner(
         (fallback_daylight(fb_dir), None, "clim=fb".to_string())
     };
 
-    // Rebalance Southwest midday sun-to-ambient contrast: warmer direct sunlight with restrained
-    // cool sky ambient fill so shadows read crisp and sun-baked tarmac never looks washed out.
+    // Rebalance Southwest midday sun-to-ambient contrast. When shadows are disabled on Mali,
+    // raise the ambient hemisphere floor slightly so the rear of the truck/trailer stays readable.
     if dl.night < 0.25 {
         let sun_lum_raw =
             0.2126 * dl.sun_color[0] + 0.7152 * dl.sun_color[1] + 0.0722 * dl.sun_color[2];
@@ -2365,8 +2399,14 @@ fn start_world_inner(
             dl.sun_color[1] * 1.03,
             dl.sun_color[2] * 0.90,
         ];
-        if sun_lum_raw > 0.2 && amb_lum_raw > sun_lum_raw * 0.28 {
-            let s = (sun_lum_raw * 0.22) / amb_lum_raw.max(1e-4);
+        if active_gfx.shadows {
+            if sun_lum_raw > 0.2 && amb_lum_raw > sun_lum_raw * 0.28 {
+                let s = (sun_lum_raw * 0.22) / amb_lum_raw.max(1e-4);
+                dl.ambient = [dl.ambient[0] * s, dl.ambient[1] * s, dl.ambient[2] * s];
+            }
+        } else if sun_lum_raw > 0.2 {
+            let target_amb = sun_lum_raw * 0.58;
+            let s = (target_amb / amb_lum_raw.max(1e-4)).clamp(0.95, 2.4);
             dl.ambient = [dl.ambient[0] * s, dl.ambient[1] * s, dl.ambient[2] * s];
         }
         dl.sun_specular = [
@@ -2380,7 +2420,7 @@ fn start_world_inner(
     let sun_lum = 0.2126 * dl.sun_color[0] + 0.7152 * dl.sun_color[1] + 0.0722 * dl.sun_color[2];
     let amb_lum = 0.2126 * dl.ambient[0] + 0.7152 * dl.ambient[1] + 0.0722 * dl.ambient[2];
     let eff_lum = (sun_lum * 0.78 + amb_lum * 0.85).max(0.5);
-    let target_ev = if active_gfx.shadows { 0.46 } else { 0.42 };
+    let target_ev = if active_gfx.shadows { 0.46 } else { 0.46 };
     let exp = (target_ev / eff_lum).clamp(0.03, 0.35);
 
     // Match distance fog to the bright warm pale-blue/cream horizon of procedural_day_sky.
@@ -2389,13 +2429,13 @@ fn start_world_inner(
         dl.fog = [0.66 * inv_exp, 0.79 * inv_exp, 0.90 * inv_exp];
         dl.fog_sun = [0.92 * inv_exp, 0.87 * inv_exp, 0.76 * inv_exp];
     }
-    dl.fog_curve[0] = dl.fog_curve[0].max(active_gfx.fog_start);
+    dl.fog_curve[0] = active_gfx.fog_start;
     dl.fog_curve[1] = if active_gfx.shadows {
         dl.fog_curve[1].min(0.00045)
     } else {
-        dl.fog_curve[1].max(0.00065)
+        dl.fog_curve[1].max(0.00095)
     };
-    dl.sky_fog_density = if active_gfx.shadows { 0.00022 } else { 0.00038 };
+    dl.sky_fog_density = if active_gfx.shadows { 0.00022 } else { 0.00042 };
 
     let (sky_ok, sky_col_max) = if let Some(sky_state) = sky_candidate {
         let sc_max = sky_state.sky_color[0]
@@ -3234,7 +3274,11 @@ pub extern "C" fn ots_world_set_gear(handle: *mut c_void, gear_sel: i32, park_br
         }
         let s = unsafe { &mut *(handle as *mut WorldSession) };
         if let Some(ref mut t) = s.truck {
-            t.gear_sel = gear_sel.clamp(-1, 1) as i8; // -1=R, 0=N, 1=D
+            let want = gear_sel.clamp(-1, 1) as i8; // -1=R, 0=N, 1=D
+            let flipping_dir = (t.gear_sel > 0 && want < 0) || (t.gear_sel < 0 && want > 0);
+            if !flipping_dir || t.speed.abs() <= 1.5 {
+                t.gear_sel = want;
+            }
             t.park_brake = park_brake != 0;
         }
     }));
@@ -3912,12 +3956,19 @@ pub extern "C" fn ots_world_step(
         } else {
             "truck_vis=none".to_string()
         };
+        let fs = s.renderer.frame_stats();
+        let cull_draws = fs.camera_draws();
+        let cull_tris = fs.camera_triangles();
+        let (hud_draws, hud_tris) = if cull_draws > 0 || cull_tris > 0 {
+            (cull_draws, cull_tris)
+        } else {
+            (s.draws as u64, s.tris as u64)
+        };
         let warn_note = if offroad_warn { " | OFF-ROAD" } else { "" };
         let msg = format!(
-            "{mph_note}GPU {:.1}ms cpu={cpu_ms:.1}ms pres={pres_ms:.1}ms{sk_note} | {sec_note}\ndraws {} | tris {} | tex {} ({} miss) | cab={cab_tag} AI={} {trl_note} | {vis_note}\nNAV {nav_city} | JOB {job_note} | phys={}{warn_note}\nSTREAM {}",
+            "{mph_note}GPU {:.1}ms cpu={cpu_ms:.1}ms pres={pres_ms:.1}ms{sk_note} | {sec_note}\ndraws {hud_draws}/{} | tris {hud_tris} | tex {} ({} miss) | cab={cab_tag} AI={} {trl_note} | {vis_note}\nNAV {nav_city} | JOB {job_note} | phys={}{warn_note}\nSTREAM {}",
             times.total_ms,
             s.draws,
-            s.tris,
             s.textures,
             s.missing_tex,
             s.ai_agents.len(),
